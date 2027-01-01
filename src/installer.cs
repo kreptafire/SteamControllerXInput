@@ -1,0 +1,464 @@
+using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Threading;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+namespace SteamControllerXInputSetup
+{
+    internal static class Native
+    {
+        public const uint DIGCF_PRESENT = 0x02;
+        public const uint DIGCF_DEVICEINTERFACE = 0x10;
+        public static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+        public static Guid VIGEM_BUS_GUID = new Guid("96E42B22-F5E9-42F8-B043-ED0F932F014F");
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SP_DEVICE_INTERFACE_DATA
+        {
+            public uint cbSize;
+            public Guid InterfaceClassGuid;
+            public uint Flags;
+            public IntPtr Reserved;
+        }
+
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern IntPtr SetupDiGetClassDevsW(ref Guid ClassGuid, IntPtr Enumerator, IntPtr hwndParent, uint Flags);
+
+        [DllImport("setupapi.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool SetupDiEnumDeviceInterfaces(IntPtr DeviceInfoSet, IntPtr DeviceInfoData, ref Guid InterfaceClassGuid, uint MemberIndex, ref SP_DEVICE_INTERFACE_DATA DeviceInterfaceData);
+
+        [DllImport("setupapi.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool SetupDiDestroyDeviceInfoList(IntPtr DeviceInfoSet);
+
+        public static bool IsViGEmInstalled()
+        {
+            try
+            {
+                Guid g = VIGEM_BUS_GUID;
+                IntPtr h = SetupDiGetClassDevsW(ref g, IntPtr.Zero, IntPtr.Zero, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+                if (h == INVALID_HANDLE_VALUE || h == IntPtr.Zero) return false;
+                try
+                {
+                    SP_DEVICE_INTERFACE_DATA did = new SP_DEVICE_INTERFACE_DATA();
+                    did.cbSize = (uint)Marshal.SizeOf(typeof(SP_DEVICE_INTERFACE_DATA));
+                    return SetupDiEnumDeviceInterfaces(h, IntPtr.Zero, ref g, 0, ref did);
+                }
+                finally { SetupDiDestroyDeviceInfoList(h); }
+            }
+            catch { return false; }
+        }
+    }
+
+    internal static class InstallOps
+    {
+        public const string AppTitle = "Steam Controller (Xinput)";
+        public const string AppVersion = "1.0.0";
+        public const string Publisher = "kreptafire";
+        public const string UninstallKeyName = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SteamControllerXInput";
+        public const string OemKeyPath = @"System\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM\VID_045E&PID_028E";
+
+        public static string MachineInstallDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Steam Controller XInput"); } }
+        public static string UserInstallDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Steam Controller XInput"); } }
+
+        public static bool IsAdmin()
+        {
+            try
+            {
+                using (WindowsIdentity id = WindowsIdentity.GetCurrent())
+                    return new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);
+            }
+            catch { return false; }
+        }
+
+        public static void StopDaemon()
+        {
+            try
+            {
+                Process[] procs = Process.GetProcessesByName("sc_xinput_bridge");
+                foreach (Process p in procs)
+                {
+                    try { p.Kill(); p.WaitForExit(2000); } catch { }
+                }
+            }
+            catch { }
+            Thread.Sleep(250);
+        }
+
+        public static void ExtractResource(string name, string destPath)
+        {
+            Assembly asm = Assembly.GetExecutingAssembly();
+            using (Stream s = asm.GetManifestResourceStream(name))
+            {
+                if (s == null)
+                    throw new InvalidOperationException("Missing embedded resource: " + name);
+                using (FileStream fs = new FileStream(destPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                    s.CopyTo(fs);
+            }
+        }
+
+        public static void CreateShortcut(string lnkPath, string targetPath, string workDir, string args, string description)
+        {
+            string dir = Path.GetDirectoryName(lnkPath);
+            if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            Type shellType = Type.GetTypeFromProgID("WScript.Shell");
+            object shell = Activator.CreateInstance(shellType);
+            object sc = shellType.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { lnkPath });
+            Type scType = sc.GetType();
+            scType.InvokeMember("TargetPath", BindingFlags.SetProperty, null, sc, new object[] { targetPath });
+            scType.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, sc, new object[] { workDir });
+            if (!string.IsNullOrEmpty(args))
+                scType.InvokeMember("Arguments", BindingFlags.SetProperty, null, sc, new object[] { args });
+            scType.InvokeMember("Description", BindingFlags.SetProperty, null, sc, new object[] { description });
+            scType.InvokeMember("Save", BindingFlags.InvokeMethod, null, sc, null);
+        }
+
+        public static void SetOemName(bool includeMachine)
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.CreateSubKey(OemKeyPath))
+                    if (k != null) k.SetValue("OEMName", AppTitle, RegistryValueKind.String);
+            }
+            catch { }
+            if (includeMachine)
+            {
+                try
+                {
+                    using (RegistryKey k = Registry.LocalMachine.CreateSubKey(OemKeyPath))
+                        if (k != null) k.SetValue("OEMName", AppTitle, RegistryValueKind.String);
+                }
+                catch { }
+            }
+        }
+
+        public static void RunInstall(bool machineInstall, bool autostart, bool launchAfter, string gremlinPluginDir)
+        {
+            string dir = machineInstall ? MachineInstallDir : UserInstallDir;
+            string exePath = Path.Combine(dir, "sc_xinput_bridge.exe");
+            string pyPath = Path.Combine(dir, "steam_controller_triton.py");
+            string uninstPath = Path.Combine(dir, "Uninstall.exe");
+
+            StopDaemon();
+            Directory.CreateDirectory(dir);
+
+            ExtractResource("sc_xinput_bridge.exe", exePath);
+            ExtractResource("steam_controller_triton.py", pyPath);
+
+            string selfPath = Application.ExecutablePath;
+            if (!string.Equals(Path.GetFullPath(selfPath), Path.GetFullPath(uninstPath), StringComparison.OrdinalIgnoreCase))
+                File.Copy(selfPath, uninstPath, true);
+
+            if (!string.IsNullOrEmpty(gremlinPluginDir) && Directory.Exists(gremlinPluginDir))
+                File.Copy(pyPath, Path.Combine(gremlinPluginDir, "steam_controller_triton.py"), true);
+
+            SetOemName(machineInstall);
+
+            string progRoot = machineInstall
+                ? Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms)
+                : Environment.GetFolderPath(Environment.SpecialFolder.Programs);
+            string startupDir = machineInstall
+                ? Environment.GetFolderPath(Environment.SpecialFolder.CommonStartup)
+                : Environment.GetFolderPath(Environment.SpecialFolder.Startup);
+
+            string menuFolder = Path.Combine(progRoot, "Steam Controller XInput");
+            Directory.CreateDirectory(menuFolder);
+            CreateShortcut(Path.Combine(menuFolder, AppTitle + ".lnk"), exePath, dir, "", "Steam Controller (Xinput) Driver Emulator");
+            CreateShortcut(Path.Combine(menuFolder, "Uninstall.lnk"), uninstPath, dir, "/uninstall", "Uninstall Steam Controller (Xinput)");
+
+            // Clean legacy per-user startup links to avoid double-launch
+            string userStartup = Environment.GetFolderPath(Environment.SpecialFolder.Startup);
+            foreach (string oldName in new[] { "SC XInput Bridge.lnk", "Steam Controller XInput.lnk" })
+            {
+                string oldLnk = Path.Combine(userStartup, oldName);
+                if (File.Exists(oldLnk)) { try { File.Delete(oldLnk); } catch { } }
+            }
+            string startupLnk = Path.Combine(startupDir, "Steam Controller XInput.lnk");
+            if (autostart)
+                CreateShortcut(startupLnk, exePath, dir, "", "Start Steam Controller (Xinput) at login");
+            else if (File.Exists(startupLnk))
+                try { File.Delete(startupLnk); } catch { }
+
+            RegistryKey root = machineInstall ? Registry.LocalMachine : Registry.CurrentUser;
+            using (RegistryKey u = root.CreateSubKey(UninstallKeyName))
+            {
+                u.SetValue("DisplayName", AppTitle);
+                u.SetValue("DisplayVersion", AppVersion);
+                u.SetValue("Publisher", Publisher);
+                u.SetValue("InstallLocation", dir);
+                u.SetValue("DisplayIcon", exePath);
+                u.SetValue("UninstallString", "\"" + uninstPath + "\" /uninstall");
+                u.SetValue("QuietUninstallString", "\"" + uninstPath + "\" /uninstall /silent");
+                u.SetValue("URLInfoAbout", "https://github.com/kreptafire/SteamControllerXInput");
+                int estKb = (int)Math.Max(1, (new FileInfo(exePath).Length + new FileInfo(uninstPath).Length + new FileInfo(pyPath).Length) / 1024);
+                u.SetValue("EstimatedSize", estKb, RegistryValueKind.DWord);
+                u.SetValue("NoModify", 1, RegistryValueKind.DWord);
+                u.SetValue("NoRepair", 1, RegistryValueKind.DWord);
+            }
+
+            if (launchAfter)
+            {
+                // Launch through explorer.exe so elevated installs still run the tray daemon at normal user integrity
+                Process.Start("explorer.exe", "\"" + exePath + "\"");
+            }
+        }
+
+        public static bool IsMachineInstalledAt(string dir)
+        {
+            return dir.StartsWith(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static void RunUninstall()
+        {
+            string dir = Path.GetDirectoryName(Path.GetFullPath(Application.ExecutablePath));
+            bool machine = IsMachineInstalledAt(dir);
+            StopDaemon();
+
+            string progRoot = machine
+                ? Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms)
+                : Environment.GetFolderPath(Environment.SpecialFolder.Programs);
+            string startupDir = machine
+                ? Environment.GetFolderPath(Environment.SpecialFolder.CommonStartup)
+                : Environment.GetFolderPath(Environment.SpecialFolder.Startup);
+
+            string menuFolder = Path.Combine(progRoot, "Steam Controller XInput");
+            if (Directory.Exists(menuFolder)) { try { Directory.Delete(menuFolder, true); } catch { } }
+            string startupLnk = Path.Combine(startupDir, "Steam Controller XInput.lnk");
+            if (File.Exists(startupLnk)) { try { File.Delete(startupLnk); } catch { } }
+
+            try
+            {
+                RegistryKey root = machine ? Registry.LocalMachine : Registry.CurrentUser;
+                root.DeleteSubKeyTree(UninstallKeyName, false);
+            }
+            catch { }
+
+            string cmd = string.Format("/c ping 127.0.0.1 -n 3 >nul & rmdir /s /q \"{0}\"", dir);
+            Process.Start(new ProcessStartInfo("cmd.exe", cmd) { CreateNoWindow = true, UseShellExecute = false });
+        }
+
+        public static bool RelaunchElevated(string args)
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = Application.ExecutablePath,
+                    Arguments = args,
+                    Verb = "runas",
+                    UseShellExecute = true
+                });
+                return true;
+            }
+            catch { return false; }
+        }
+    }
+
+    internal sealed class SetupForm : Form
+    {
+        private readonly RadioButton _rbMachine;
+        private readonly RadioButton _rbUser;
+        private readonly CheckBox _chkAutoStart;
+        private readonly CheckBox _chkLaunch;
+        private readonly CheckBox _chkGremlin;
+        private readonly TextBox _txtGremlin;
+
+        public SetupForm()
+        {
+            Text = "Steam Controller (Xinput) Setup v" + InstallOps.AppVersion;
+            ClientSize = new Size(500, 340);
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            BackColor = Color.FromArgb(18, 22, 28);
+            ForeColor = Color.FromArgb(226, 234, 244);
+
+            Controls.Add(new Label
+            {
+                Text = "Steam Controller (Xinput) Driver Emulator Setup",
+                Font = new Font("Segoe UI", 11.5f, FontStyle.Bold),
+                ForeColor = Color.FromArgb(88, 212, 255),
+                Location = new Point(18, 14),
+                Size = new Size(464, 24)
+            });
+
+            bool vigemOk = Native.IsViGEmInstalled();
+            Controls.Add(new Label
+            {
+                Text = vigemOk ? "ViGEmBus Driver: Installed (Ready)" : "ViGEmBus Driver: NOT FOUND (required to emulate Xbox 360)",
+                ForeColor = vigemOk ? Color.FromArgb(52, 211, 118) : Color.FromArgb(245, 166, 35),
+                Font = new Font("Segoe UI", 8.8f, FontStyle.Bold),
+                Location = new Point(18, 44),
+                Size = new Size(464, 20)
+            });
+
+            if (!vigemOk)
+            {
+                LinkLabel lnk = new LinkLabel
+                {
+                    Text = "Download Nefarius ViGEmBus Driver",
+                    LinkColor = Color.FromArgb(96, 188, 255),
+                    Location = new Point(18, 64),
+                    Size = new Size(250, 18)
+                };
+                lnk.Click += (s, e) => Process.Start("https://github.com/nefarius/ViGEmBus/releases/latest");
+                Controls.Add(lnk);
+            }
+
+            _rbMachine = new RadioButton
+            {
+                Text = "All Users — Machine Install (C:\\Program Files\\Steam Controller XInput\\)",
+                Checked = true,
+                ForeColor = ForeColor,
+                Location = new Point(20, 96),
+                Size = new Size(460, 22)
+            };
+            _rbUser = new RadioButton
+            {
+                Text = "Current User Only — Local Install (%LOCALAPPDATA%\\Programs\\Steam Controller XInput\\)",
+                ForeColor = ForeColor,
+                Location = new Point(20, 122),
+                Size = new Size(460, 22)
+            };
+            Controls.Add(_rbMachine);
+            Controls.Add(_rbUser);
+
+            _chkAutoStart = new CheckBox { Text = "Start automatically at Windows login", Checked = true, ForeColor = ForeColor, Location = new Point(20, 158), Size = new Size(400, 22) };
+            _chkLaunch = new CheckBox { Text = "Launch Steam Controller (Xinput) after install", Checked = true, ForeColor = ForeColor, Location = new Point(20, 182), Size = new Size(400, 22) };
+            string defaultJg = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Joystick Gremlin");
+            _chkGremlin = new CheckBox { Text = "Also copy generic Joystick Gremlin plugin (steam_controller_triton.py):", Checked = Directory.Exists(defaultJg), ForeColor = ForeColor, Location = new Point(20, 210), Size = new Size(455, 22) };
+            _txtGremlin = new TextBox { Text = defaultJg, Location = new Point(40, 236), Size = new Size(364, 23) };
+            Button btnBrowse = new Button { Text = "Browse...", Location = new Point(410, 235), Size = new Size(72, 25), FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(40, 48, 60), ForeColor = ForeColor };
+            btnBrowse.Click += (s, e) =>
+            {
+                using (FolderBrowserDialog fbd = new FolderBrowserDialog())
+                {
+                    if (fbd.ShowDialog(this) == DialogResult.OK) _txtGremlin.Text = fbd.SelectedPath;
+                }
+            };
+            Controls.AddRange(new Control[] { _chkAutoStart, _chkLaunch, _chkGremlin, _txtGremlin, btnBrowse });
+
+            Button btnInstall = new Button
+            {
+                Text = "Install",
+                Location = new Point(292, 286),
+                Size = new Size(94, 32),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(32, 130, 74),
+                ForeColor = Color.White,
+                Font = new Font("Segoe UI", 9.0f, FontStyle.Bold)
+            };
+            Button btnCancel = new Button
+            {
+                Text = "Cancel",
+                Location = new Point(394, 286),
+                Size = new Size(88, 32),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(48, 56, 68),
+                ForeColor = ForeColor
+            };
+            btnCancel.Click += (s, e) => Close();
+            btnInstall.Click += OnInstallClick;
+            Controls.Add(btnInstall);
+            Controls.Add(btnCancel);
+        }
+
+        private void OnInstallClick(object sender, EventArgs e)
+        {
+            bool machine = _rbMachine.Checked;
+            string gDir = _chkGremlin.Checked ? _txtGremlin.Text.Trim() : "";
+            if (machine && !InstallOps.IsAdmin())
+            {
+                string args = "/install-machine" + (_chkAutoStart.Checked ? "" : " /no-autostart") + (_chkLaunch.Checked ? "" : " /no-launch");
+                if (!string.IsNullOrEmpty(gDir)) args += " \"/gremlin-dir=" + gDir + "\"";
+                if (InstallOps.RelaunchElevated(args))
+                    Close();
+                return;
+            }
+            try
+            {
+                InstallOps.RunInstall(machine, _chkAutoStart.Checked, _chkLaunch.Checked, gDir);
+                MessageBox.Show(this, "Installed successfully to:\n" + (machine ? InstallOps.MachineInstallDir : InstallOps.UserInstallDir), InstallOps.AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                Close();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "Install failed: " + ex.Message, InstallOps.AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+    }
+
+    internal static class Program
+    {
+        [STAThread]
+        private static int Main(string[] args)
+        {
+            bool machineFlag = false, userFlag = false, uninstFlag = false, silent = false, autostart = true, launch = true;
+            string gremlinDir = "";
+
+            foreach (string a in args)
+            {
+                string low = a.ToLowerInvariant();
+                if (low == "/install-machine") machineFlag = true;
+                else if (low == "/install-user") userFlag = true;
+                else if (low == "/uninstall") uninstFlag = true;
+                else if (low == "/silent") silent = true;
+                else if (low == "/no-autostart") autostart = false;
+                else if (low == "/no-launch") launch = false;
+                else if (low.StartsWith("/gremlin-dir=")) gremlinDir = a.Substring("/gremlin-dir=".Length).Trim('"');
+            }
+
+            if (uninstFlag)
+            {
+                string dir = Path.GetDirectoryName(Path.GetFullPath(Application.ExecutablePath));
+                if (InstallOps.IsMachineInstalledAt(dir) && !InstallOps.IsAdmin())
+                {
+                    return InstallOps.RelaunchElevated("/uninstall" + (silent ? " /silent" : "")) ? 0 : 1;
+                }
+                if (!silent)
+                {
+                    DialogResult r = MessageBox.Show("Uninstall " + InstallOps.AppTitle + "?", InstallOps.AppTitle, MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                    if (r != DialogResult.Yes) return 0;
+                }
+                InstallOps.RunUninstall();
+                return 0;
+            }
+
+            if (machineFlag || userFlag)
+            {
+                bool machine = machineFlag;
+                if (machine && !InstallOps.IsAdmin())
+                {
+                    string passArgs = "/install-machine" + (silent ? " /silent" : "") + (autostart ? "" : " /no-autostart") + (launch ? "" : " /no-launch");
+                    if (!string.IsNullOrEmpty(gremlinDir)) passArgs += " \"/gremlin-dir=" + gremlinDir + "\"";
+                    return InstallOps.RelaunchElevated(passArgs) ? 0 : 1;
+                }
+                try
+                {
+                    InstallOps.RunInstall(machine, autostart, launch, gremlinDir);
+                    if (!silent)
+                        MessageBox.Show("Installed successfully to:\n" + (machine ? InstallOps.MachineInstallDir : InstallOps.UserInstallDir), InstallOps.AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return 0;
+                }
+                catch (Exception ex)
+                {
+                    if (!silent)
+                        MessageBox.Show("Install failed: " + ex.Message, InstallOps.AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return 2;
+                }
+            }
+
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            Application.Run(new SetupForm());
+            return 0;
+        }
+    }
+}
