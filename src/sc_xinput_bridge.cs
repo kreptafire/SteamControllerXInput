@@ -42,7 +42,11 @@ namespace SCXInputBridge
         public const uint MOUSEEVENTF_RIGHTUP = 0x0010;
         public const uint MOUSEEVENTF_MIDDLEDOWN = 0x0020;
         public const uint MOUSEEVENTF_MIDDLEUP = 0x0040;
+        public const uint MOUSEEVENTF_XDOWN = 0x0080;
+        public const uint MOUSEEVENTF_XUP = 0x0100;
         public const uint MOUSEEVENTF_WHEEL = 0x0800;
+        public const uint XBUTTON1 = 0x0001;
+        public const uint XBUTTON2 = 0x0002;
 
         public const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
         public const uint KEYEVENTF_KEYUP = 0x0002;
@@ -307,6 +311,43 @@ namespace SCXInputBridge
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr OpenProcess(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, uint dwProcessId);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool QueryFullProcessImageNameW(IntPtr hProcess, uint dwFlags, System.Text.StringBuilder lpExeName, ref uint lpdwSize);
+
+        public static string GetForegroundProcessExeName()
+        {
+            try
+            {
+                IntPtr hwnd = GetForegroundWindow();
+                if (hwnd == IntPtr.Zero) return "";
+                uint pid;
+                GetWindowThreadProcessId(hwnd, out pid);
+                if (pid == 0) return "";
+                IntPtr hProc = OpenProcess(0x1000u, false, pid);
+                if (hProc == IntPtr.Zero) return "";
+                try
+                {
+                    System.Text.StringBuilder sb = new System.Text.StringBuilder(512);
+                    uint cap = (uint)sb.Capacity;
+                    if (QueryFullProcessImageNameW(hProc, 0, sb, ref cap))
+                        return Path.GetFileName(sb.ToString()).ToLowerInvariant();
+                }
+                finally { CloseHandle(hProc); }
+            }
+            catch { }
+            return "";
+        }
+
         public static void SendMouseMove(int dx, int dy)
         {
             if (dx == 0 && dy == 0) return;
@@ -318,7 +359,7 @@ namespace SCXInputBridge
             SendInput(1, inp, Marshal.SizeOf(typeof(INPUT)));
         }
 
-        // which: 0 = Left, 1 = Right, 2 = Middle
+        // which: 0 = Left, 1 = Right, 2 = Middle, 3 = XButton1, 4 = XButton2
         public static void SendMouseButton(int which, bool down)
         {
             INPUT[] inp = new INPUT[1];
@@ -327,8 +368,18 @@ namespace SCXInputBridge
                 inp[0].u.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
             else if (which == 1)
                 inp[0].u.mi.dwFlags = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
-            else
+            else if (which == 2)
                 inp[0].u.mi.dwFlags = down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
+            else if (which == 3)
+            {
+                inp[0].u.mi.dwFlags = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP;
+                inp[0].u.mi.mouseData = XBUTTON1;
+            }
+            else if (which == 4)
+            {
+                inp[0].u.mi.dwFlags = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP;
+                inp[0].u.mi.mouseData = XBUTTON2;
+            }
             SendInput(1, inp, Marshal.SizeOf(typeof(INPUT)));
         }
 
@@ -1206,6 +1257,8 @@ namespace SCXInputBridge
         public DesktopSwitchBinding DesktopSwitch { get; private set; }
         public int DesktopSwitchHoldMs { get; private set; }
         public bool ShowModeToasts { get; private set; }
+        public string ActiveProfileId { get; private set; }
+        public bool AutoSwitchProfiles { get; private set; }
 
         public SettingsStore(string _ignoredExeDir)
         {
@@ -1223,6 +1276,8 @@ namespace SCXInputBridge
             DesktopSwitch = DesktopSwitchBinding.HoldHamburger;
             DesktopSwitchHoldMs = 850;
             ShowModeToasts = true;
+            ActiveProfileId = "builtin_default";
+            AutoSwitchProfiles = true;
             Load();
         }
 
@@ -1276,6 +1331,10 @@ namespace SCXInputBridge
                         }
                         else if (key.Equals("ShowModeToasts", StringComparison.OrdinalIgnoreCase))
                             ShowModeToasts = ParseBool(val);
+                        else if (key.Equals("ActiveProfileId", StringComparison.OrdinalIgnoreCase))
+                            ActiveProfileId = val;
+                        else if (key.Equals("AutoSwitchProfiles", StringComparison.OrdinalIgnoreCase))
+                            AutoSwitchProfiles = ParseBool(val);
                     }
                 }
                 catch { }
@@ -1303,7 +1362,9 @@ namespace SCXInputBridge
                         "LeftPadScrollMode=" + LeftPadScrollMode.ToString(),
                         "DesktopSwitch=" + DesktopSwitch.ToString(),
                         "DesktopSwitchHoldMs=" + DesktopSwitchHoldMs.ToString(CultureInfo.InvariantCulture),
-                        "ShowModeToasts=" + (ShowModeToasts ? "1" : "0")
+                        "ShowModeToasts=" + (ShowModeToasts ? "1" : "0"),
+                        "ActiveProfileId=" + (ActiveProfileId ?? "builtin_default"),
+                        "AutoSwitchProfiles=" + (AutoSwitchProfiles ? "1" : "0")
                     };
                     File.WriteAllLines(_path, lines);
                 }
@@ -1321,6 +1382,8 @@ namespace SCXInputBridge
         public void SetDesktopSwitch(DesktopSwitchBinding v) { lock (_lock) { DesktopSwitch = v; } Save(); }
         public void SetDesktopSwitchHoldMs(int ms) { lock (_lock) { DesktopSwitchHoldMs = Math.Max(300, Math.Min(2500, ms)); } Save(); }
         public void SetShowModeToasts(bool v) { lock (_lock) { ShowModeToasts = v; } Save(); }
+        public void SetActiveProfileId(string id) { lock (_lock) { ActiveProfileId = string.IsNullOrEmpty(id) ? "builtin_default" : id; } Save(); }
+        public void SetAutoSwitchProfiles(bool v) { lock (_lock) { AutoSwitchProfiles = v; } Save(); }
     }
 
     internal struct HapticEvent
@@ -1787,6 +1850,8 @@ namespace SCXInputBridge
         public bool GremlinConnected;
         public bool AppFocused;
         public byte GremlinMode;
+        public string ActiveProfileName;
+        public string ActiveActionSetName;
         public ushort OutButtons;
         public byte OutLt, OutRt;
         public short OutLx, OutLy, OutRx, OutRy;
@@ -1815,6 +1880,9 @@ namespace SCXInputBridge
         private const long HidSleepTimeoutMs = 2000;
 
         public readonly SettingsStore Settings;
+        public readonly ProfileStore Profiles = new ProfileStore();
+        private readonly ProfileRuntime _profileRuntime = new ProfileRuntime();
+        private volatile string _autoMatchedProfileId = null;
         private readonly ViGEmX360 _pad = new ViGEmX360();
         private readonly DesktopEmulator _desktop = new DesktopEmulator();
         private readonly object _stateLock = new object();
@@ -2058,6 +2126,9 @@ namespace SCXInputBridge
                 s.GremlinMode = _gremlinMode;
                 s.AppFocused = s.GremlinConnected && ((_subFlags & Protocol.SubFlagAppFocused) != 0);
             }
+            string effId = _autoMatchedProfileId ?? Settings.ActiveProfileId;
+            s.ActiveProfileName = _desktopActiveNow ? "Desktop (Steam Default)" : Profiles.GetById(effId).Name;
+            s.ActiveActionSetName = _profileRuntime.ActiveSetName;
             return s;
         }
 
@@ -2155,6 +2226,24 @@ namespace SCXInputBridge
                     {
                         ZeroPad(false);
                         _pad.Disconnect();
+                    }
+
+                    // Per-app profile auto-switching (does not override external UDP focused apps like Gremlin)
+                    if (_hidConnected && Settings.AutoSwitchProfiles)
+                    {
+                        string fgExe = Native.GetForegroundProcessExeName();
+                        ControllerProfile match = Profiles.FindByAppExe(fgExe);
+                        string nextAuto = match != null ? match.Id : null;
+                        if (!string.Equals(nextAuto, _autoMatchedProfileId, StringComparison.OrdinalIgnoreCase))
+                        {
+                            _autoMatchedProfileId = nextAuto;
+                            ControllerProfile nowP = Profiles.GetById(nextAuto ?? Settings.ActiveProfileId);
+                            EnqueueToast("Profile: " + nowP.Name, match != null ? ("Auto-switched for " + fgExe) : "Restored default profile", Color.FromArgb(56, 189, 248));
+                        }
+                    }
+                    else if (_autoMatchedProfileId != null)
+                    {
+                        _autoMatchedProfileId = null;
                     }
                 }
 
@@ -2371,7 +2460,7 @@ namespace SCXInputBridge
                 lock (_hidOpLock) { dev = _activeHid; }
                 if (dev == null) continue;
 
-                uint readTimeout = (_desktopActiveNow && _desktop.Trackball.IsCoasting) ? 10u : 40u;
+                uint readTimeout = (_profileRuntime.IsCoasting || (_desktopActiveNow && _desktop.Trackball.IsCoasting)) ? 10u : 40u;
                 byte[] buf;
                 int n = dev.ReadPacket(readTimeout, out buf);
                 long readDoneTicks = Stopwatch.GetTimestamp();
@@ -2381,6 +2470,7 @@ namespace SCXInputBridge
                 if (n < 0)
                 {
                     CloseActiveHid();
+                    _profileRuntime.ReleaseAll();
                     ZeroPad(false);
                     if (_pad.IsPluggedIn) _pad.Disconnect();
                     EnqueueToast("Controller Disconnected", "Virtual Xbox 360 gamepad removed", Color.FromArgb(110, 120, 136));
@@ -2394,6 +2484,7 @@ namespace SCXInputBridge
                     if ((nowMs - _lastHidPacketMs) >= HidSleepTimeoutMs)
                     {
                         CloseActiveHid();
+                        _profileRuntime.ReleaseAll();
                         ZeroPad(false);
                         if (_pad.IsPluggedIn) _pad.Disconnect();
                         EnqueueToast("Controller Sleeping", "Virtual Xbox 360 gamepad removed", Color.FromArgb(110, 120, 136));
@@ -2404,10 +2495,15 @@ namespace SCXInputBridge
                     _desktop.TickPulses(nowMs);
                     if (_desktopActiveNow)
                         _desktop.TickCoasting(nowSec, Settings, FireHaptic);
-                    else if (_tapPulseXusbMask != 0 && nowMs >= _tapPulseUntilMs)
+                    else
                     {
-                        _tapPulseXusbMask = 0;
-                        ZeroPad(false);
+                        string idleProfId = _autoMatchedProfileId ?? Settings.ActiveProfileId;
+                        _profileRuntime.TickIdle(Profiles.GetById(idleProfId), nowSec, nowMs, FireHaptic);
+                        if (_tapPulseXusbMask != 0 && nowMs >= _tapPulseUntilMs)
+                        {
+                            _tapPulseXusbMask = 0;
+                            ZeroPad(false);
+                        }
                     }
                     if (nowMs - lastHbMs >= StatusHeartbeatMs) { PushStatusHeartbeat(); lastHbMs = nowMs; }
                     continue;
@@ -2556,11 +2652,47 @@ namespace SCXInputBridge
 
                 if (_desktopActiveNow)
                 {
+                    _profileRuntime.ReleaseAll();
                     _desktop.Process(ref st, prevBtns, nowSec, nowMs, Settings, FireHaptic);
+                }
+                else if (appFocused)
+                {
+                    _profileRuntime.ReleaseAll();
+                    ApplyStateToX360(ref st, readDoneTicks, nowMs, suppressXusbMask);
                 }
                 else
                 {
-                    ApplyStateToX360(ref st, readDoneTicks, nowMs, suppressXusbMask);
+                    string effProfId = _autoMatchedProfileId ?? Settings.ActiveProfileId;
+                    ControllerProfile effProf = Profiles.GetById(effProfId);
+                    ushort pBtns;
+                    byte pLt, pRt;
+                    short pLx, pLy, pRx, pRy;
+                    _profileRuntime.Process(effProf, ref st, prevBtns, nowSec, nowMs, suppressXusbMask, FireHaptic, out pBtns, out pLt, out pRt, out pLx, out pLy, out pRx, out pRy);
+                    if (_tapPulseXusbMask != 0 && nowMs < _tapPulseUntilMs)
+                        pBtns |= _tapPulseXusbMask;
+                    bool changed;
+                    bool nonZero = (pBtns != 0 || pLt != 0 || pRt != 0 || pLx != 0 || pLy != 0 || pRx != 0 || pRy != 0);
+                    lock (_stateLock)
+                    {
+                        changed = (pBtns != _outBtns || pLt != _outLt || pRt != _outRt || pLx != _outLx || pLy != _outLy || pRx != _outRx || pRy != _outRy);
+                        if (changed || (nonZero && (nowMs - _lastSubmitMs) >= KeepaliveMs))
+                        {
+                            _outBtns = pBtns; _outLt = pLt; _outRt = pRt;
+                            _outLx = pLx; _outLy = pLy; _outRx = pRx; _outRy = pRy;
+                            _lastSubmitMs = nowMs;
+                        }
+                        else
+                        {
+                            changed = false;
+                        }
+                    }
+                    if (changed && _pad.IsPluggedIn)
+                    {
+                        _pad.SubmitReport(pBtns, pLt, pRt, pLx, pLy, pRx, pRy);
+                        long doneTicks = Stopwatch.GetTimestamp();
+                        double us = (doneTicks - readDoneTicks) * 1000000.0 / Stopwatch.Frequency;
+                        if (us >= 0.0 && us < 500000.0) RecordLatencyUs(us);
+                    }
                 }
 
                 // Forward full raw packet to subscribed Gremlin client (even on desktop so SC refocus works immediately)
@@ -3315,6 +3447,7 @@ namespace SCXInputBridge
     {
         private readonly DriverEngine _engine;
         private readonly Action _openTester;
+        private readonly Action _openConfig;
         private readonly System.Windows.Forms.Timer _timer;
         private readonly Label _lblHeader;
         private readonly Label _lblConn, _lblVigem, _lblSteam, _lblPerf, _lblGremlin, _lblOut;
@@ -3323,10 +3456,11 @@ namespace SCXInputBridge
         private readonly ComboBox _cmbFriction, _cmbSens, _cmbScroll, _cmbSwitch, _cmbHoldMs;
         private bool _updatingUi = false;
 
-        public StatsForm(DriverEngine engine, Action openTester)
+        public StatsForm(DriverEngine engine, Action openTester, Action openConfig)
         {
             _engine = engine;
             _openTester = openTester;
+            _openConfig = openConfig;
             Text = "Steam Controller (Xinput) — Live Stats & Trackpad Options";
             ClientSize = new Size(464, 504);
             FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -3424,11 +3558,23 @@ namespace SCXInputBridge
             _lblGremlin = MakeReadout(mono, 346, 42);
             _lblOut = MakeReadout(mono, 396, 58);
 
+            Button btnCfg = new Button
+            {
+                Text = "Controller Configurator...",
+                Location = new Point(14, 462),
+                Size = new Size(212, 28),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(32, 130, 74),
+                ForeColor = Color.White
+            };
+            btnCfg.Click += (s, e) => { if (_openConfig != null) _openConfig(); };
+            Controls.Add(btnCfg);
+
             Button btnTester = new Button
             {
-                Text = "Open Controller Hardware Tester...",
-                Location = new Point(14, 462),
-                Size = new Size(436, 28),
+                Text = "Hardware Tester...",
+                Location = new Point(238, 462),
+                Size = new Size(212, 28),
                 FlatStyle = FlatStyle.Flat,
                 BackColor = Color.FromArgb(28, 72, 108),
                 ForeColor = Color.White
@@ -3511,8 +3657,8 @@ namespace SCXInputBridge
 
             _lblGremlin.Text = s.GremlinConnected
                 ? string.Format("Client:  CONNECTED ({0})\r\nStatus:  {1}",
-                    Protocol.GremlinModeLabel(s.GremlinMode), s.AppFocused ? "Game focused (pure X360)" : "Unfocused (Standalone mode)")
-                : "Client:  Offline (Standalone mode active)\r\nStatus:  Native X360 + UDP bus ready";
+                    Protocol.GremlinModeLabel(s.GremlinMode), s.AppFocused ? "Game focused (pure X360)" : ("Profile: " + s.ActiveProfileName))
+                : string.Format("Profile: {0} ({1})\r\nStatus:  Native X360 + UDP bus ready", s.ActiveProfileName, s.ActiveActionSetName);
 
             _lblOut.Text = string.Format(
                 "X360: LS({0,6},{1,6}) RS({2,6},{3,6}) LT:{4,3} RT:{5,3} B:0x{6:X4}\r\n" +
@@ -3541,7 +3687,10 @@ namespace SCXInputBridge
         private readonly ToolStripMenuItem[] _miSwitches;
         private readonly StatsForm _statsForm;
         private readonly HardwareTesterForm _testerForm;
+        private readonly ConfiguratorForm _configForm;
         private readonly ModeToastForm _toastForm;
+        private readonly ToolStripMenuItem _subProfiles;
+        private readonly ToolStripMenuItem _miAutoSwitch;
         private readonly System.Windows.Forms.Timer _iconTimer;
         private int _tickCount = 0;
         private string _lastIconKey = "";
@@ -3551,7 +3700,8 @@ namespace SCXInputBridge
         {
             _engine = engine;
             _testerForm = new HardwareTesterForm(engine);
-            _statsForm = new StatsForm(engine, ShowTester);
+            _configForm = new ConfiguratorForm(engine, ShowTester);
+            _statsForm = new StatsForm(engine, ShowTester, ShowConfig);
             _toastForm = new ModeToastForm();
 
             ContextMenuStrip menu = new ContextMenuStrip();
@@ -3612,9 +3762,18 @@ namespace SCXInputBridge
             _miSteam = new ToolStripMenuItem("Yield to Steam (Auto-Pause)");
             _miSteam.Click += (s, e) => { _engine.Settings.SetYieldToSteam(!_engine.Settings.YieldToSteam); UpdateTray(); };
 
+            ToolStripMenuItem miConfig = new ToolStripMenuItem("Controller Configurator & Profiles...");
+            miConfig.Font = new Font(miConfig.Font, FontStyle.Bold);
+            ToolStripMenuItem miImport = new ToolStripMenuItem("Copy / Import Profile from Steam...");
+            _subProfiles = new ToolStripMenuItem("Active Profile");
+            _miAutoSwitch = new ToolStripMenuItem("Auto-Switch Profiles by App (.exe)");
+            _miAutoSwitch.Click += (s, e) => { _engine.Settings.SetAutoSwitchProfiles(!_engine.Settings.AutoSwitchProfiles); UpdateTray(); };
+
             ToolStripMenuItem miTester = new ToolStripMenuItem("Controller Hardware Tester...");
             ToolStripMenuItem miStats = new ToolStripMenuItem("Live Stats & Latency...");
             ToolStripMenuItem miExit = new ToolStripMenuItem("Exit");
+            miConfig.Click += (s, e) => ShowConfig();
+            miImport.Click += (s, e) => { ShowConfig(); _configForm.OpenSteamImport(); };
             miTester.Click += (s, e) => ShowTester();
             miStats.Click += (s, e) => ShowStats();
             miExit.Click += (s, e) => ExitApp();
@@ -3622,6 +3781,11 @@ namespace SCXInputBridge
             menu.Items.AddRange(new ToolStripItem[]
             {
                 _miStatus,
+                new ToolStripSeparator(),
+                miConfig,
+                miImport,
+                _subProfiles,
+                _miAutoSwitch,
                 new ToolStripSeparator(),
                 _miDesktop,
                 _miGamepad,
@@ -3643,7 +3807,7 @@ namespace SCXInputBridge
                 Text = "Steam Controller (Xinput)",
                 Visible = true
             };
-            _tray.DoubleClick += (s, e) => ShowStats();
+            _tray.DoubleClick += (s, e) => ShowConfig();
 
             _iconTimer = new System.Windows.Forms.Timer { Interval = 120 };
             _iconTimer.Tick += (s, e) =>
@@ -3663,6 +3827,14 @@ namespace SCXInputBridge
             UpdateTray();
         }
 
+        private void ShowConfig()
+        {
+            _configForm.ReloadProfiles(_engine.Settings.ActiveProfileId);
+            if (!_configForm.Visible) _configForm.Show();
+            _configForm.BringToFront();
+            _configForm.Activate();
+        }
+
         private void ShowTester()
         {
             if (!_testerForm.Visible) _testerForm.Show();
@@ -3678,31 +3850,97 @@ namespace SCXInputBridge
             _statsForm.Activate();
         }
 
-        private static Icon BuildStatusIcon(Color fill)
+        private static GraphicsPath RoundedRect(float x, float y, float w, float h, float r)
         {
-            using (Bitmap bmp = new Bitmap(16, 16))
-            using (Graphics g = Graphics.FromImage(bmp))
+            GraphicsPath path = new GraphicsPath();
+            float d = r * 2f;
+            path.AddArc(x, y, d, d, 180, 90);
+            path.AddArc(x + w - d, y, d, d, 270, 90);
+            path.AddArc(x + w - d, y + h - d, d, d, 0, 90);
+            path.AddArc(x, y + h - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+
+        private static Icon BuildStatusIcon(Color accent)
+        {
+            using (Bitmap master = new Bitmap(64, 64, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            using (Graphics g = Graphics.FromImage(master))
             {
-                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.SmoothingMode = SmoothingMode.HighQuality;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 g.Clear(Color.Transparent);
-                using (SolidBrush b = new SolidBrush(fill))
-                    g.FillEllipse(b, 1, 1, 13, 13);
-                using (Pen p = new Pen(Color.FromArgb(20, 20, 24), 1.5f))
-                    g.DrawEllipse(p, 1, 1, 13, 13);
-                using (SolidBrush dot = new SolidBrush(Color.FromArgb(245, 250, 255)))
+
+                using (GraphicsPath badge = RoundedRect(2f, 2f, 60f, 60f, 13f))
                 {
-                    g.FillEllipse(dot, 4, 6, 3, 3);
-                    g.FillEllipse(dot, 9, 6, 3, 3);
+                    using (SolidBrush bg = new SolidBrush(Color.FromArgb(255, 18, 25, 36)))
+                        g.FillPath(bg, badge);
+                    using (Pen rim = new Pen(accent, 4.5f))
+                        g.DrawPath(rim, badge);
                 }
-                IntPtr hIcon = bmp.GetHicon();
-                try { return (Icon)Icon.FromHandle(hIcon).Clone(); }
-                finally { Native.DestroyIcon(hIcon); }
+
+                // Stylized Steam Controller silhouette
+                using (GraphicsPath body = new GraphicsPath())
+                {
+                    PointF[] pts = new PointF[]
+                    {
+                        new PointF(20, 20), new PointF(44, 20), new PointF(51, 24),
+                        new PointF(55, 34), new PointF(54, 46), new PointF(48, 49),
+                        new PointF(42, 43), new PointF(38, 37), new PointF(26, 37),
+                        new PointF(22, 43), new PointF(16, 49), new PointF(10, 46),
+                        new PointF(9, 34), new PointF(13, 24)
+                    };
+                    body.AddClosedCurve(pts, 0.38f);
+                    using (SolidBrush sb = new SolidBrush(Color.FromArgb(245, 228, 236, 246)))
+                        g.FillPath(sb, body);
+                }
+
+                // Dual circular trackpads
+                using (SolidBrush pd = new SolidBrush(Color.FromArgb(255, 24, 34, 48)))
+                {
+                    g.FillEllipse(pd, 13, 24, 13, 13);
+                    g.FillEllipse(pd, 38, 24, 13, 13);
+                }
+
+                // Center status-colored XInput guide LED
+                using (SolidBrush ledBg = new SolidBrush(Color.FromArgb(255, 14, 20, 28)))
+                    g.FillEllipse(ledBg, 26, 25, 12, 12);
+                using (SolidBrush led = new SolidBrush(accent))
+                    g.FillEllipse(led, 28, 27, 8, 8);
+
+                using (Bitmap small = new Bitmap(32, 32, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+                using (Graphics sg = Graphics.FromImage(small))
+                {
+                    sg.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    sg.SmoothingMode = SmoothingMode.HighQuality;
+                    sg.DrawImage(master, 0, 0, 32, 32);
+                    IntPtr hIcon = small.GetHicon();
+                    try { return (Icon)Icon.FromHandle(hIcon).Clone(); }
+                    finally { Native.DestroyIcon(hIcon); }
+                }
             }
         }
 
         private void UpdateTray()
         {
             StatsSnapshot s = _engine.GetStats();
+            _miAutoSwitch.Checked = _engine.Settings.AutoSwitchProfiles;
+            _subProfiles.DropDownItems.Clear();
+            ControllerProfile[] profs = _engine.Profiles.ListAll();
+            for (int i = 0; i < profs.Length; i++)
+            {
+                ControllerProfile p = profs[i];
+                ToolStripMenuItem pi = new ToolStripMenuItem(p.ToString());
+                pi.Checked = string.Equals(p.Id, _engine.Settings.ActiveProfileId, StringComparison.OrdinalIgnoreCase);
+                string capId = p.Id;
+                pi.Click += (snd, ev) =>
+                {
+                    _engine.Settings.SetActiveProfileId(capId);
+                    _engine.EnqueueToast("Profile: " + p.Name, "Switched active profile", Color.FromArgb(56, 189, 248));
+                    UpdateTray();
+                };
+                _subProfiles.DropDownItems.Add(pi);
+            }
             _miDesktop.Checked = s.StandaloneDesktop;
             _miGamepad.Checked = !s.StandaloneDesktop;
             _miToasts.Checked = _engine.Settings.ShowModeToasts;
@@ -3776,6 +4014,7 @@ namespace SCXInputBridge
             _iconTimer.Stop();
             _tray.Visible = false;
             _testerForm.Dispose();
+            _configForm.Dispose();
             _statsForm.Dispose();
             _toastForm.Dispose();
             if (_currentIcon != null) { _currentIcon.Dispose(); _currentIcon = null; }

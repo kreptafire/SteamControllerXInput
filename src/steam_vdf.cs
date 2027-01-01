@@ -1,0 +1,968 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Text;
+using System.Text.RegularExpressions;
+using Microsoft.Win32;
+
+namespace SCXInputBridge
+{
+    internal sealed class VdfNode
+    {
+        public string Key;
+        public string Value;
+        public bool IsBlock;
+        public List<VdfNode> Children;
+
+        public VdfNode(string key, string value)
+        {
+            Key = key;
+            Value = value;
+            IsBlock = false;
+            Children = null;
+        }
+
+        private VdfNode(string key)
+        {
+            Key = key;
+            Value = null;
+            IsBlock = true;
+            Children = new List<VdfNode>();
+        }
+
+        public static VdfNode MakeBlock(string key) { return new VdfNode(key); }
+
+        public void Add(string key, string val)
+        {
+            if (Children == null) Children = new List<VdfNode>();
+            Children.Add(new VdfNode(key, val ?? ""));
+        }
+
+        public VdfNode Get(string key)
+        {
+            if (!IsBlock || Children == null) return null;
+            for (int i = 0; i < Children.Count; i++)
+                if (string.Equals(Children[i].Key, key, StringComparison.OrdinalIgnoreCase))
+                    return Children[i];
+            return null;
+        }
+
+        public List<VdfNode> GetAll(string key)
+        {
+            List<VdfNode> res = new List<VdfNode>();
+            if (!IsBlock || Children == null) return res;
+            for (int i = 0; i < Children.Count; i++)
+                if (string.Equals(Children[i].Key, key, StringComparison.OrdinalIgnoreCase))
+                    res.Add(Children[i]);
+            return res;
+        }
+
+        public string GetString(string key, string def)
+        {
+            VdfNode n = Get(key);
+            return (n != null && !n.IsBlock && n.Value != null) ? n.Value : def;
+        }
+
+        public int GetInt(string key, int def)
+        {
+            string s = GetString(key, null);
+            int v;
+            if (s != null && int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out v))
+                return v;
+            return def;
+        }
+
+        public double GetDouble(string key, double def)
+        {
+            string s = GetString(key, null);
+            double v;
+            if (s != null && double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out v))
+                return v;
+            return def;
+        }
+    }
+
+    internal static class VdfCodec
+    {
+        public static VdfNode Parse(string text)
+        {
+            VdfNode root = VdfNode.MakeBlock("root");
+            if (string.IsNullOrEmpty(text)) return root;
+            int pos = 0;
+            ParseChildren(text, ref pos, root);
+            return root;
+        }
+
+        private static void SkipWs(string s, ref int pos)
+        {
+            int len = s.Length;
+            while (pos < len)
+            {
+                char c = s[pos];
+                if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\uFEFF') { pos++; continue; }
+                if (c == '/' && pos + 1 < len && s[pos + 1] == '/')
+                {
+                    pos += 2;
+                    while (pos < len && s[pos] != '\n') pos++;
+                    continue;
+                }
+                break;
+            }
+        }
+
+        private static string ReadToken(string s, ref int pos)
+        {
+            SkipWs(s, ref pos);
+            if (pos >= s.Length) return null;
+            char c = s[pos];
+            if (c == '{' || c == '}')
+            {
+                pos++;
+                return c.ToString();
+            }
+            if (c == '"')
+            {
+                pos++;
+                StringBuilder sb = new StringBuilder();
+                while (pos < s.Length)
+                {
+                    char ch = s[pos++];
+                    if (ch == '\\' && pos < s.Length)
+                    {
+                        char esc = s[pos++];
+                        if (esc == 'n') sb.Append('\n');
+                        else if (esc == 't') sb.Append('\t');
+                        else if (esc == 'r') sb.Append('\r');
+                        else sb.Append(esc);
+                    }
+                    else if (ch == '"')
+                    {
+                        break;
+                    }
+                    else
+                    {
+                        sb.Append(ch);
+                    }
+                }
+                return sb.ToString();
+            }
+            int start = pos;
+            while (pos < s.Length)
+            {
+                char ch = s[pos];
+                if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '{' || ch == '}' || ch == '"')
+                    break;
+                pos++;
+            }
+            return s.Substring(start, pos - start);
+        }
+
+        private static void ParseChildren(string s, ref int pos, VdfNode parent)
+        {
+            while (true)
+            {
+                string key = ReadToken(s, ref pos);
+                if (key == null || key == "}") return;
+                if (key == "{") continue;
+                string next = ReadToken(s, ref pos);
+                if (next == null) return;
+                if (next == "{")
+                {
+                    VdfNode blk = VdfNode.MakeBlock(key);
+                    ParseChildren(s, ref pos, blk);
+                    parent.Children.Add(blk);
+                }
+                else if (next == "}")
+                {
+                    return;
+                }
+                else
+                {
+                    parent.Children.Add(new VdfNode(key, next));
+                }
+            }
+        }
+
+        private static string Escape(string s)
+        {
+            if (s == null) return "";
+            return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "").Replace("\n", "\\n").Replace("\t", "\\t");
+        }
+
+        public static string Write(VdfNode node)
+        {
+            StringBuilder sb = new StringBuilder();
+            WriteNode(node, sb, 0);
+            return sb.ToString();
+        }
+
+        private static void WriteNode(VdfNode n, StringBuilder sb, int indent)
+        {
+            for (int i = 0; i < indent; i++) sb.Append('\t');
+            sb.Append('"').Append(Escape(n.Key)).Append('"');
+            if (!n.IsBlock)
+            {
+                sb.Append("\t\t\"").Append(Escape(n.Value)).Append("\"\r\n");
+                return;
+            }
+            sb.Append("\r\n");
+            for (int i = 0; i < indent; i++) sb.Append('\t');
+            sb.Append("{\r\n");
+            if (n.Children != null)
+            {
+                for (int i = 0; i < n.Children.Count; i++)
+                    WriteNode(n.Children[i], sb, indent + 1);
+            }
+            for (int i = 0; i < indent; i++) sb.Append('\t');
+            sb.Append("}\r\n");
+        }
+    }
+
+    internal sealed class SteamConfigEntry
+    {
+        public string SourceCategory;
+        public string DisplayName;
+        public string GameOrFolder;
+        public string ControllerType;
+        public string FilePath;
+        public DateTime ModifiedUtc;
+    }
+
+    internal sealed class SteamImportResult
+    {
+        public ControllerProfile Profile;
+        public int ImportedCount;
+        public int SkippedSteamNativeCount;
+        public List<string> Notes = new List<string>();
+    }
+
+    internal static class SteamDiscovery
+    {
+        public static string FindSteamRoot()
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(@"Software\Valve\Steam"))
+                {
+                    if (k != null)
+                    {
+                        string p = k.GetValue("SteamPath") as string;
+                        if (!string.IsNullOrEmpty(p))
+                        {
+                            p = p.Replace('/', '\\');
+                            if (Directory.Exists(p)) return p;
+                        }
+                    }
+                }
+            }
+            catch { }
+            string[] fallbacks = new string[] { @"C:\Program Files (x86)\Steam", @"C:\Program Files\Steam", @"D:\Steam" };
+            for (int i = 0; i < fallbacks.Length; i++)
+                if (Directory.Exists(fallbacks[i])) return fallbacks[i];
+            return "";
+        }
+
+        private static Dictionary<string, string> BuildAppNameMap(string steamRoot)
+        {
+            Dictionary<string, string> map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (string.IsNullOrEmpty(steamRoot)) return map;
+            List<string> libs = new List<string>();
+            libs.Add(steamRoot);
+            string lfPath = Path.Combine(steamRoot, @"steamapps\libraryfolders.vdf");
+            if (File.Exists(lfPath))
+            {
+                try
+                {
+                    VdfNode lf = VdfCodec.Parse(File.ReadAllText(lfPath, Encoding.UTF8));
+                    VdfNode root = lf.Get("libraryfolders");
+                    if (root != null && root.Children != null)
+                    {
+                        for (int i = 0; i < root.Children.Count; i++)
+                        {
+                            string lp = root.Children[i].GetString("path", null);
+                            if (!string.IsNullOrEmpty(lp) && Directory.Exists(lp))
+                                libs.Add(lp);
+                        }
+                    }
+                }
+                catch { }
+            }
+            for (int i = 0; i < libs.Count; i++)
+            {
+                string sa = Path.Combine(libs[i], "steamapps");
+                if (!Directory.Exists(sa)) continue;
+                try
+                {
+                    string[] acfs = Directory.GetFiles(sa, "appmanifest_*.acf");
+                    for (int j = 0; j < acfs.Length; j++)
+                    {
+                        try
+                        {
+                            VdfNode an = VdfCodec.Parse(File.ReadAllText(acfs[j], Encoding.UTF8));
+                            VdfNode st = an.Get("AppState");
+                            if (st != null)
+                            {
+                                string id = st.GetString("appid", "");
+                                string name = st.GetString("name", "");
+                                if (!string.IsNullOrEmpty(id) && !string.IsNullOrEmpty(name))
+                                    map[id] = name;
+                            }
+                        }
+                        catch { }
+                    }
+                }
+                catch { }
+            }
+            return map;
+        }
+
+        private static void AddConfigEntry(List<SteamConfigEntry> list, string filePath, string category, string gameOrFolder, Dictionary<string, string> appNames)
+        {
+            if (!File.Exists(filePath)) return;
+            try
+            {
+                FileInfo fi = new FileInfo(filePath);
+                string text = File.ReadAllText(filePath, Encoding.UTF8);
+                VdfNode root = VdfCodec.Parse(text);
+                VdfNode cm = root.Get("controller_mappings");
+                if (cm == null) return;
+
+                string title = cm.GetString("title", "");
+                if (string.IsNullOrEmpty(title) || title.StartsWith("#"))
+                {
+                    VdfNode loc = cm.Get("localization");
+                    if (loc != null)
+                    {
+                        VdfNode en = loc.Get("english");
+                        if (en != null)
+                        {
+                            string lt = en.GetString("title", "");
+                            if (!string.IsNullOrEmpty(lt)) title = lt;
+                        }
+                    }
+                }
+                if (string.IsNullOrEmpty(title) || title.StartsWith("#"))
+                    title = Path.GetFileNameWithoutExtension(filePath).Replace("controller_neptune_", "").Replace("_controller_config", "").Replace("_", " ");
+
+                string game = gameOrFolder;
+                if (!string.IsNullOrEmpty(gameOrFolder) && appNames != null && appNames.ContainsKey(gameOrFolder))
+                    game = appNames[gameOrFolder];
+
+                SteamConfigEntry e = new SteamConfigEntry();
+                e.SourceCategory = category;
+                e.DisplayName = title.Trim();
+                e.GameOrFolder = game;
+                e.ControllerType = cm.GetString("controller_type", "unknown");
+                e.FilePath = filePath;
+                e.ModifiedUtc = fi.LastWriteTimeUtc;
+                list.Add(e);
+            }
+            catch { }
+        }
+
+        public static List<SteamConfigEntry> DiscoverConfigs()
+        {
+            List<SteamConfigEntry> list = new List<SteamConfigEntry>();
+            string steamRoot = FindSteamRoot();
+            if (string.IsNullOrEmpty(steamRoot)) return list;
+            Dictionary<string, string> appNames = BuildAppNameMap(steamRoot);
+
+            // 1. User saved configs
+            string ud = Path.Combine(steamRoot, "userdata");
+            if (Directory.Exists(ud))
+            {
+                try
+                {
+                    string[] userDirs = Directory.GetDirectories(ud);
+                    for (int i = 0; i < userDirs.Length; i++)
+                    {
+                        string remote = Path.Combine(userDirs[i], @"241100\remote");
+                        if (Directory.Exists(remote))
+                        {
+                            string[] vdfs = Directory.GetFiles(remote, "*_controller_config.vdf");
+                            for (int j = 0; j < vdfs.Length; j++)
+                            {
+                                string baseName = Path.GetFileNameWithoutExtension(vdfs[j]).Replace("_controller_config", "");
+                                AddConfigEntry(list, vdfs[j], "My Steam Configs", baseName, appNames);
+                            }
+                        }
+                        string cfgRoot = Path.Combine(userDirs[i], @"config\controller_configs\apps");
+                        if (Directory.Exists(cfgRoot))
+                        {
+                            string[] vdfs = Directory.GetFiles(cfgRoot, "*.vdf", SearchOption.AllDirectories);
+                            for (int j = 0; j < vdfs.Length; j++)
+                            {
+                                Match m = Regex.Match(vdfs[j], @"\\apps\\(\d+)\\", RegexOptions.IgnoreCase);
+                                string appId = m.Success ? m.Groups[1].Value : "Custom App";
+                                AddConfigEntry(list, vdfs[j], "My Steam Configs", appId, appNames);
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            // 2. Steam built-in templates (prioritize Neptune/Triton/Steam Controller)
+            string baseDir = Path.Combine(steamRoot, "controller_base");
+            AddConfigEntry(list, Path.Combine(baseDir, "desktop_neptune.vdf"), "Steam Templates", "Steam Deck / Desktop", appNames);
+            string tplDir = Path.Combine(baseDir, "templates");
+            if (Directory.Exists(tplDir))
+            {
+                try
+                {
+                    string[] vdfs = Directory.GetFiles(tplDir, "*.vdf");
+                    Array.Sort(vdfs, StringComparer.OrdinalIgnoreCase);
+                    for (int i = 0; i < vdfs.Length; i++)
+                    {
+                        string fn = Path.GetFileName(vdfs[i]).ToLowerInvariant();
+                        if (fn.Contains("neptune") || fn.Contains("triton") || fn.Contains("steamcontroller"))
+                            AddConfigEntry(list, vdfs[i], "Steam Templates", "Valve Template", appNames);
+                    }
+                }
+                catch { }
+            }
+
+            // 3. Workshop layouts
+            string wsDir = Path.Combine(steamRoot, @"steamapps\workshop\content\241100");
+            if (Directory.Exists(wsDir))
+            {
+                try
+                {
+                    string[] vdfs = Directory.GetFiles(wsDir, "*.vdf", SearchOption.AllDirectories);
+                    for (int i = 0; i < vdfs.Length; i++)
+                    {
+                        string folder = Path.GetFileName(Path.GetDirectoryName(vdfs[i]));
+                        AddConfigEntry(list, vdfs[i], "Workshop Layouts", "Workshop #" + folder, appNames);
+                    }
+                }
+                catch { }
+            }
+
+            return list;
+        }
+    }
+
+    internal static class SteamVdfImporter
+    {
+        private static readonly Dictionary<string, ushort> ValveKeyMap = BuildValveKeyMap();
+
+        private static Dictionary<string, ushort> BuildValveKeyMap()
+        {
+            Dictionary<string, ushort> m = new Dictionary<string, ushort>(StringComparer.OrdinalIgnoreCase);
+            for (char c = 'A'; c <= 'Z'; c++) m[c.ToString()] = (ushort)c;
+            for (char c = '0'; c <= '9'; c++) { m[c.ToString()] = (ushort)c; m["KEY_" + c] = (ushort)c; }
+            for (int f = 1; f <= 12; f++) m["F" + f] = (ushort)(0x6F + f);
+            m["ESCAPE"] = 0x1B; m["ESC"] = 0x1B;
+            m["TAB"] = 0x09;
+            m["SPACE"] = 0x20;
+            m["RETURN"] = 0x0D; m["ENTER"] = 0x0D;
+            m["BACKSPACE"] = 0x08;
+            m["DELETE"] = 0x2E; m["DEL"] = 0x2E;
+            m["INSERT"] = 0x2D;
+            m["HOME"] = 0x24;
+            m["END"] = 0x23;
+            m["PAGE_UP"] = 0x21; m["PAGEUP"] = 0x21;
+            m["PAGE_DOWN"] = 0x22; m["PAGEDOWN"] = 0x22;
+            m["UP_ARROW"] = 0x26; m["UP"] = 0x26;
+            m["DOWN_ARROW"] = 0x28; m["DOWN"] = 0x28;
+            m["LEFT_ARROW"] = 0x25; m["LEFT"] = 0x25;
+            m["RIGHT_ARROW"] = 0x27; m["RIGHT"] = 0x27;
+            m["LEFT_SHIFT"] = 0xA0; m["LSHIFT"] = 0xA0;
+            m["RIGHT_SHIFT"] = 0xA1; m["RSHIFT"] = 0xA1;
+            m["LEFT_CONTROL"] = 0xA2; m["LCTRL"] = 0xA2; m["CONTROL"] = 0xA2;
+            m["RIGHT_CONTROL"] = 0xA3; m["RCTRL"] = 0xA3;
+            m["LEFT_ALT"] = 0xA4; m["LALT"] = 0xA4; m["ALT"] = 0xA4;
+            m["RIGHT_ALT"] = 0xA5; m["RALT"] = 0xA5;
+            m["LEFT_WIN"] = 0x5B; m["LWIN"] = 0x5B; m["WINDOWS"] = 0x5B;
+            m["CAPS_LOCK"] = 0x14;
+            m["MINUS"] = 0xBD; m["DASH"] = 0xBD;
+            m["EQUAL"] = 0xBB; m["EQUALS"] = 0xBB;
+            m["LEFT_BRACKET"] = 0xDB; m["RIGHT_BRACKET"] = 0xDD;
+            m["BACKSLASH"] = 0xDC;
+            m["SEMICOLON"] = 0xBA;
+            m["SINGLE_QUOTE"] = 0xDE; m["APOSTROPHE"] = 0xDE;
+            m["COMMA"] = 0xBC;
+            m["PERIOD"] = 0xBE;
+            m["FORWARD_SLASH"] = 0xBF; m["SLASH"] = 0xBF;
+            m["BACKTICK"] = 0xC0; m["TILDE"] = 0xC0;
+            for (int n = 0; n <= 9; n++) m["NUMPAD_" + n] = (ushort)(0x60 + n);
+            m["NUMPAD_PLUS"] = 0x6B; m["NUMPAD_MINUS"] = 0x6D;
+            m["NUMPAD_MULTIPLY"] = 0x6A; m["NUMPAD_DIVIDE"] = 0x6F;
+            m["NUMPAD_PERIOD"] = 0x6E;
+            m["VOLUME_UP"] = 0xAF; m["VOLUME_DOWN"] = 0xAE; m["VOLUME_MUTE"] = 0xAD;
+            m["MEDIA_PLAY_PAUSE"] = 0xB3; m["MEDIA_NEXT_TRACK"] = 0xB0; m["MEDIA_PREV_TRACK"] = 0xB1;
+            return m;
+        }
+
+        private static bool TryParseValveBinding(string raw, Dictionary<string, string> presetNames, out BindingTarget target, out bool isSteamNative)
+        {
+            target = BindingTarget.None();
+            isSteamNative = false;
+            if (string.IsNullOrEmpty(raw)) return false;
+
+            string primary = raw.Split(',')[0].Trim();
+            if (primary.Length == 0) return false;
+            string[] parts = primary.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length < 2) return false;
+
+            string kind = parts[0].ToLowerInvariant();
+            string arg = parts[1].ToUpperInvariant();
+
+            if (kind == "xinput_button")
+            {
+                GamepadButton btn = GamepadButton.None;
+                switch (arg)
+                {
+                    case "A": btn = GamepadButton.A; break;
+                    case "B": btn = GamepadButton.B; break;
+                    case "X": btn = GamepadButton.X; break;
+                    case "Y": btn = GamepadButton.Y; break;
+                    case "SHOULDER_LEFT": case "LEFT_BUMPER": btn = GamepadButton.LB; break;
+                    case "SHOULDER_RIGHT": case "RIGHT_BUMPER": btn = GamepadButton.RB; break;
+                    case "START": btn = GamepadButton.Start; break;
+                    case "SELECT": case "BACK": btn = GamepadButton.Back; break;
+                    case "JOYSTICK_LEFT": btn = GamepadButton.L3; break;
+                    case "JOYSTICK_RIGHT": btn = GamepadButton.R3; break;
+                    case "DPAD_UP": btn = GamepadButton.DpadUp; break;
+                    case "DPAD_DOWN": btn = GamepadButton.DpadDown; break;
+                    case "DPAD_LEFT": btn = GamepadButton.DpadLeft; break;
+                    case "DPAD_RIGHT": btn = GamepadButton.DpadRight; break;
+                    case "TRIGGER_LEFT": btn = GamepadButton.LeftTriggerFull; break;
+                    case "TRIGGER_RIGHT": btn = GamepadButton.RightTriggerFull; break;
+                }
+                if (btn != GamepadButton.None)
+                {
+                    target = BindingTarget.MakeGamepad(btn);
+                    return true;
+                }
+                return false;
+            }
+            if (kind == "key_press")
+            {
+                ushort vk;
+                if (ValveKeyMap.TryGetValue(arg, out vk))
+                {
+                    target = BindingTarget.MakeKey(vk);
+                    return true;
+                }
+                return false;
+            }
+            if (kind == "mouse_button")
+            {
+                MouseAction ma = MouseAction.None;
+                switch (arg)
+                {
+                    case "LEFT": ma = MouseAction.LeftClick; break;
+                    case "RIGHT": ma = MouseAction.RightClick; break;
+                    case "MIDDLE": ma = MouseAction.MiddleClick; break;
+                    case "BACKWARD": case "MOUSE4": ma = MouseAction.XButton1; break;
+                    case "FORWARD": case "MOUSE5": ma = MouseAction.XButton2; break;
+                }
+                if (ma != MouseAction.None)
+                {
+                    target = BindingTarget.MakeMouse(ma);
+                    return true;
+                }
+                return false;
+            }
+            if (kind == "mouse_wheel")
+            {
+                if (arg == "SCROLL_UP") { target = BindingTarget.MakeMouse(MouseAction.WheelUp); return true; }
+                if (arg == "SCROLL_DOWN") { target = BindingTarget.MakeMouse(MouseAction.WheelDown); return true; }
+                return false;
+            }
+            if (kind == "controller_action")
+            {
+                if (arg == "CHANGE_PRESET" && parts.Length >= 3)
+                {
+                    string pid = parts[2];
+                    string pname = presetNames.ContainsKey(pid) ? presetNames[pid] : ("Set " + pid);
+                    target = BindingTarget.MakeActionSet(pname, false);
+                    return true;
+                }
+                isSteamNative = true;
+                return false;
+            }
+            if (kind == "game_action")
+            {
+                isSteamNative = true;
+                return false;
+            }
+            return false;
+        }
+
+        private static HapticStrength ParseHaptic(int val)
+        {
+            if (val <= 0) return HapticStrength.Off;
+            if (val == 1) return HapticStrength.Low;
+            if (val == 2) return HapticStrength.Medium;
+            return HapticStrength.High;
+        }
+
+        private static ButtonBinding ParseInputBinding(VdfNode inputNode, Dictionary<string, string> presetNames, SteamImportResult result)
+        {
+            ButtonBinding bb = ButtonBinding.None();
+            if (inputNode == null) return bb;
+            VdfNode actsNode = inputNode.Get("activators");
+            if (actsNode == null || actsNode.Children == null || actsNode.Children.Count == 0)
+                return bb;
+
+            List<ActivatorEntry> list = new List<ActivatorEntry>();
+            for (int i = 0; i < actsNode.Children.Count; i++)
+            {
+                VdfNode actGroup = actsNode.Children[i];
+                if (!actGroup.IsBlock) continue;
+                ActivatorKind ak = ActivatorKind.Regular;
+                string gKey = actGroup.Key.ToLowerInvariant();
+                if (gKey.Contains("long")) ak = ActivatorKind.LongPress;
+                else if (gKey.Contains("double")) ak = ActivatorKind.DoublePress;
+                else if (gKey.Contains("start")) ak = ActivatorKind.StartPress;
+                else if (gKey.Contains("release")) ak = ActivatorKind.ReleasePress;
+
+                List<VdfNode> bindings = actGroup.GetAll("bindings");
+                for (int b = 0; b < bindings.Count; b++)
+                {
+                    VdfNode bn = bindings[b];
+                    if (bn.Children == null) continue;
+                    string raw = bn.GetString("binding", null);
+                    if (string.IsNullOrEmpty(raw)) continue;
+                    BindingTarget target;
+                    bool nativeSkip;
+                    if (TryParseValveBinding(raw, presetNames, out target, out nativeSkip))
+                    {
+                        ActivatorEntry ae = new ActivatorEntry();
+                        ae.Kind = ak;
+                        ae.Target = target;
+                        VdfNode st = actGroup.Get("settings");
+                        if (st != null)
+                        {
+                            if (ak == ActivatorKind.LongPress)
+                                ae.HoldOrWindowMs = Math.Max(150, st.GetInt("long_press_time", 325));
+                            else if (ak == ActivatorKind.DoublePress)
+                                ae.HoldOrWindowMs = Math.Max(150, st.GetInt("double_tap_time", 250));
+                            ae.Toggle = st.GetInt("toggle", 0) != 0;
+                            ae.Turbo = st.GetInt("hold_repeats", 0) != 0;
+                            ae.TurboRateMs = Math.Max(20, st.GetInt("repeat_rate", 80));
+                            ae.Haptic = ParseHaptic(st.GetInt("haptic_intensity", 0));
+                        }
+                        list.Add(ae);
+                        result.ImportedCount++;
+                    }
+                    else if (nativeSkip)
+                    {
+                        result.SkippedSteamNativeCount++;
+                    }
+                }
+            }
+            if (list.Count > 0) bb.Activators = list;
+            return bb;
+        }
+
+        private static bool HasAnyBinding(ButtonBinding b)
+        {
+            return b != null && b.Primary.Target.Kind != OutputKind.None;
+        }
+
+        public static SteamImportResult ImportFile(string vdfPath)
+        {
+            SteamImportResult res = new SteamImportResult();
+            string text = File.ReadAllText(vdfPath, Encoding.UTF8);
+            VdfNode root = VdfCodec.Parse(text);
+            VdfNode cm = root.Get("controller_mappings");
+            if (cm == null)
+                throw new InvalidDataException("Not a valid Steam controller_mappings VDF file.");
+
+            string title = cm.GetString("title", "");
+            if (string.IsNullOrEmpty(title) || title.StartsWith("#"))
+            {
+                VdfNode loc = cm.Get("localization");
+                VdfNode en = loc != null ? loc.Get("english") : null;
+                if (en != null) title = en.GetString("title", "");
+            }
+            if (string.IsNullOrEmpty(title) || title.StartsWith("#"))
+                title = Path.GetFileNameWithoutExtension(vdfPath).Replace("_controller_config", "").Replace("controller_neptune_", "").Replace("_", " ");
+
+            ControllerProfile p = new ControllerProfile();
+            p.Name = title.Trim() + " (Steam Import)";
+            p.Description = "Imported from " + Path.GetFileName(vdfPath) + " (" + cm.GetString("controller_type", "unknown") + ")";
+            p.ImportedSource = vdfPath;
+            res.Profile = p;
+
+            // Index groups by id
+            Dictionary<string, VdfNode> groups = new Dictionary<string, VdfNode>(StringComparer.OrdinalIgnoreCase);
+            List<VdfNode> gList = cm.GetAll("group");
+            for (int i = 0; i < gList.Count; i++)
+            {
+                string id = gList[i].GetString("id", "");
+                if (!string.IsNullOrEmpty(id)) groups[id] = gList[i];
+            }
+
+            // Index preset names for change_preset bindings
+            List<VdfNode> pList = cm.GetAll("preset");
+            Dictionary<string, string> presetNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < pList.Count; i++)
+            {
+                string pid = pList[i].GetString("id", i.ToString(CultureInfo.InvariantCulture));
+                string pname = pList[i].GetString("name", "Set " + pid);
+                presetNames[pid] = pname;
+            }
+
+            if (pList.Count == 0)
+            {
+                ActionSetConfig fallback = new ActionSetConfig("Default");
+                p.ActionSets.Add(fallback);
+                return res;
+            }
+
+            for (int pi = 0; pi < pList.Count; pi++)
+            {
+                VdfNode pn = pList[pi];
+                ActionSetConfig set = new ActionSetConfig(pn.GetString("name", "Default"));
+                VdfNode gsb = pn.Get("group_source_bindings");
+                if (gsb != null && gsb.Children != null)
+                {
+                    for (int ci = 0; ci < gsb.Children.Count; ci++)
+                    {
+                        VdfNode bind = gsb.Children[ci];
+                        if (bind.IsBlock || string.IsNullOrEmpty(bind.Value)) continue;
+                        string[] toks = bind.Value.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                        if (toks.Length < 2 || !string.Equals(toks[1], "active", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        VdfNode gn;
+                        if (!groups.TryGetValue(bind.Key, out gn)) continue;
+                        ApplyGroup(set, toks[0].ToLowerInvariant(), gn, presetNames, res);
+                    }
+                }
+                p.ActionSets.Add(set);
+            }
+
+            if (res.SkippedSteamNativeCount > 0)
+                res.Notes.Add(res.SkippedSteamNativeCount + " Steam-native game_action/controller_action binding(s) skipped (not supported outside Steam Input).");
+            return res;
+        }
+
+        private static void ApplyGroup(ActionSetConfig set, string src, VdfNode gn, Dictionary<string, string> presetNames, SteamImportResult res)
+        {
+            string mode = gn.GetString("mode", "").ToLowerInvariant();
+            VdfNode inputs = gn.Get("inputs");
+            VdfNode settings = gn.Get("settings");
+
+            if (src == "button_diamond")
+            {
+                if (inputs == null) return;
+                ButtonBinding a = ParseInputBinding(inputs.Get("button_a"), presetNames, res);
+                ButtonBinding b = ParseInputBinding(inputs.Get("button_b"), presetNames, res);
+                ButtonBinding x = ParseInputBinding(inputs.Get("button_x"), presetNames, res);
+                ButtonBinding y = ParseInputBinding(inputs.Get("button_y"), presetNames, res);
+                if (HasAnyBinding(a)) set.SetButton(ControlSlot.A, a);
+                if (HasAnyBinding(b)) set.SetButton(ControlSlot.B, b);
+                if (HasAnyBinding(x)) set.SetButton(ControlSlot.X, x);
+                if (HasAnyBinding(y)) set.SetButton(ControlSlot.Y, y);
+                return;
+            }
+
+            if (src == "dpad")
+            {
+                if (inputs == null) return;
+                ButtonBinding u = ParseInputBinding(inputs.Get("dpad_north"), presetNames, res);
+                ButtonBinding d = ParseInputBinding(inputs.Get("dpad_south"), presetNames, res);
+                ButtonBinding l = ParseInputBinding(inputs.Get("dpad_west"), presetNames, res);
+                ButtonBinding r = ParseInputBinding(inputs.Get("dpad_east"), presetNames, res);
+                if (HasAnyBinding(u)) set.SetButton(ControlSlot.DpadUp, u);
+                if (HasAnyBinding(d)) set.SetButton(ControlSlot.DpadDown, d);
+                if (HasAnyBinding(l)) set.SetButton(ControlSlot.DpadLeft, l);
+                if (HasAnyBinding(r)) set.SetButton(ControlSlot.DpadRight, r);
+                return;
+            }
+
+            if (src == "switches")
+            {
+                if (inputs == null) return;
+                MapSwitch(set, inputs, "left_bumper", ControlSlot.L1, presetNames, res);
+                MapSwitch(set, inputs, "right_bumper", ControlSlot.R1, presetNames, res);
+                MapSwitch(set, inputs, "button_escape", ControlSlot.View, presetNames, res);
+                MapSwitch(set, inputs, "start", ControlSlot.View, presetNames, res);
+                MapSwitch(set, inputs, "button_menu", ControlSlot.Menu, presetNames, res);
+                MapSwitch(set, inputs, "select", ControlSlot.Menu, presetNames, res);
+                MapSwitch(set, inputs, "left_grip", ControlSlot.L4, presetNames, res);
+                MapSwitch(set, inputs, "button_back_left", ControlSlot.L4, presetNames, res);
+                MapSwitch(set, inputs, "button_back_left_upper", ControlSlot.L5, presetNames, res);
+                MapSwitch(set, inputs, "left_grip_upper", ControlSlot.L5, presetNames, res);
+                MapSwitch(set, inputs, "right_grip", ControlSlot.R4, presetNames, res);
+                MapSwitch(set, inputs, "button_back_right", ControlSlot.R4, presetNames, res);
+                MapSwitch(set, inputs, "button_back_right_upper", ControlSlot.R5, presetNames, res);
+                MapSwitch(set, inputs, "right_grip_upper", ControlSlot.R5, presetNames, res);
+                MapSwitch(set, inputs, "button_steam", ControlSlot.Steam, presetNames, res);
+                MapSwitch(set, inputs, "button_qam", ControlSlot.Qam, presetNames, res);
+                return;
+            }
+
+            if (src == "left_trigger" || src == "right_trigger")
+            {
+                TriggerConfig tc = (src == "left_trigger") ? set.LeftTrigger : set.RightTrigger;
+                if (settings != null)
+                {
+                    int outTr = settings.GetInt("output_trigger", src == "left_trigger" ? 1 : 2);
+                    tc.AnalogMode = outTr == 0 ? TriggerAnalogMode.Off : (outTr == 2 ? TriggerAnalogMode.RightTrigger : TriggerAnalogMode.LeftTrigger);
+                    int hap = settings.GetInt("haptic_intensity", 0);
+                    tc.Haptic = ParseHaptic(hap);
+                    int edge = settings.GetInt("edge_binding_radius", -1);
+                    if (edge >= 0) tc.SoftThreshold = Math.Max(0.05, Math.Min(0.95, edge / 32767.0));
+                }
+                if (inputs != null)
+                {
+                    ButtonBinding soft = ParseInputBinding(inputs.Get("edge"), presetNames, res);
+                    ButtonBinding full = ParseInputBinding(inputs.Get("click"), presetNames, res);
+                    if (HasAnyBinding(soft)) tc.SoftPull = soft;
+                    if (HasAnyBinding(full)) tc.FullPull = full;
+                }
+                return;
+            }
+
+            if (src == "joystick" || src == "right_joystick")
+            {
+                bool isRight = (src == "right_joystick");
+                StickConfig sc = isRight ? set.RightStick : set.LeftStick;
+                sc.OutputRightStick = isRight;
+                if (mode == "dpad") sc.Mode = StickMode.DPad;
+                else if (mode == "absolute_mouse" || mode == "joystick_mouse") sc.Mode = StickMode.AsMouse;
+                else if (mode == "scrollwheel") sc.Mode = StickMode.ScrollWheel;
+                else if (mode == "disabled") sc.Mode = StickMode.Disabled;
+                else sc.Mode = StickMode.JoystickMove;
+
+                if (settings != null)
+                {
+                    int dzIn = settings.GetInt("deadzone_inner_radius", -1);
+                    if (dzIn >= 0) sc.InnerDeadzone = Math.Max(0.0, Math.Min(0.45, dzIn / 32767.0));
+                    int dzOut = settings.GetInt("deadzone_outer_radius", -1);
+                    if (dzOut > 0) sc.OuterDeadzone = Math.Max(0.55, Math.Min(1.0, dzOut / 32767.0));
+                    int shape = settings.GetInt("deadzone_shape", 0);
+                    sc.DeadzoneShape = shape == 1 ? DeadzoneShape.Cross : (shape == 2 ? DeadzoneShape.Square : DeadzoneShape.Circle);
+                    int sens = settings.GetInt("sensitivity", -1);
+                    if (sens > 0) sc.MouseSensitivity = Math.Max(0.4, Math.Min(2.5, sens / 100.0));
+                    sc.InvertY = settings.GetInt("invert_y", 0) != 0;
+                    sc.Haptic = ParseHaptic(settings.GetInt("haptic_intensity", 0));
+                }
+                if (inputs != null)
+                {
+                    ButtonBinding u = ParseInputBinding(inputs.Get("dpad_north"), presetNames, res);
+                    ButtonBinding d = ParseInputBinding(inputs.Get("dpad_south"), presetNames, res);
+                    ButtonBinding l = ParseInputBinding(inputs.Get("dpad_west"), presetNames, res);
+                    ButtonBinding r = ParseInputBinding(inputs.Get("dpad_east"), presetNames, res);
+                    ButtonBinding clk = ParseInputBinding(inputs.Get("click"), presetNames, res);
+                    ButtonBinding tch = ParseInputBinding(inputs.Get("touch"), presetNames, res);
+                    ButtonBinding outer = ParseInputBinding(inputs.Get("edge"), presetNames, res);
+                    if (HasAnyBinding(u)) sc.DirUp = u;
+                    if (HasAnyBinding(d)) sc.DirDown = d;
+                    if (HasAnyBinding(l)) sc.DirLeft = l;
+                    if (HasAnyBinding(r)) sc.DirRight = r;
+                    if (HasAnyBinding(clk))
+                    {
+                        sc.ClickAction = clk;
+                        set.SetButton(isRight ? ControlSlot.R3 : ControlSlot.L3, clk.Clone());
+                    }
+                    if (HasAnyBinding(tch)) sc.TouchAction = tch;
+                    if (HasAnyBinding(outer)) sc.OuterRingBinding = outer;
+                }
+                return;
+            }
+
+            if (src == "left_trackpad" || src == "right_trackpad")
+            {
+                bool isRight = (src == "right_trackpad");
+                TrackpadConfig pc = isRight ? set.RightPad : set.LeftPad;
+                pc.OutputRightStick = isRight;
+                if (mode == "absolute_mouse" || mode == "joystick_mouse") pc.Mode = PadMode.AsMouse;
+                else if (mode == "joystick_move" || mode == "joystick_camera") pc.Mode = PadMode.AsJoystick;
+                else if (mode == "dpad") pc.Mode = PadMode.DPad;
+                else if (mode == "scrollwheel") pc.Mode = PadMode.ScrollWheel;
+                else if (mode == "four_buttons") pc.Mode = PadMode.ButtonPad;
+                else pc.Mode = PadMode.Disabled;
+
+                if (settings != null)
+                {
+                    pc.Trackball = settings.GetInt("trackball", 1) != 0;
+                    int fric = settings.GetInt("friction", 1);
+                    pc.Friction = fric <= 0 ? FrictionPreset.Low : (fric >= 2 ? FrictionPreset.High : FrictionPreset.Medium);
+                    int sens = settings.GetInt("sensitivity", -1);
+                    if (sens > 0) pc.Sensitivity = Math.Max(0.4, Math.Min(2.5, sens / 100.0));
+                    pc.RotationDeg = Math.Max(-45.0, Math.Min(45.0, settings.GetDouble("rotation", 0.0)));
+                    pc.RequiresClick = settings.GetInt("requires_click", 0) != 0;
+                    pc.Haptic = ParseHaptic(settings.GetInt("haptic_intensity", 2));
+                    int scType = settings.GetInt("scroll_type", 0);
+                    pc.ScrollStyle = scType == 1 ? ScrollMode.Vertical : ScrollMode.Circular;
+                }
+                if (inputs != null)
+                {
+                    ButtonBinding clk = ParseInputBinding(inputs.Get("click"), presetNames, res);
+                    ButtonBinding tch = ParseInputBinding(inputs.Get("touch"), presetNames, res);
+                    ButtonBinding dtap = ParseInputBinding(inputs.Get("doubletap"), presetNames, res);
+                    ButtonBinding u = ParseInputBinding(inputs.Get("dpad_north"), presetNames, res);
+                    ButtonBinding d = ParseInputBinding(inputs.Get("dpad_south"), presetNames, res);
+                    ButtonBinding l = ParseInputBinding(inputs.Get("dpad_west"), presetNames, res);
+                    ButtonBinding r = ParseInputBinding(inputs.Get("dpad_east"), presetNames, res);
+                    ButtonBinding cw = ParseInputBinding(inputs.Get("scroll_clockwise"), presetNames, res);
+                    ButtonBinding ccw = ParseInputBinding(inputs.Get("scroll_counterclockwise"), presetNames, res);
+                    if (HasAnyBinding(clk)) pc.ClickAction = clk;
+                    if (HasAnyBinding(tch)) pc.TouchAction = tch;
+                    if (HasAnyBinding(dtap)) pc.DoubleTapAction = dtap;
+                    if (HasAnyBinding(u)) pc.DirUp = u;
+                    if (HasAnyBinding(d)) pc.DirDown = d;
+                    if (HasAnyBinding(l)) pc.DirLeft = l;
+                    if (HasAnyBinding(r)) pc.DirRight = r;
+                    if (HasAnyBinding(cw)) pc.ScrollCw = cw;
+                    if (HasAnyBinding(ccw)) pc.ScrollCcw = ccw;
+                }
+                return;
+            }
+
+            if (src == "gyro")
+            {
+                GyroConfig gc = set.Gyro;
+                if (mode == "gyro_to_mouse" || mode == "absolute_mouse") gc.Mode = GyroMode.AsMouse;
+                else if (mode == "joystick_camera" || mode == "joystick_move") gc.Mode = GyroMode.AsJoystickRight;
+                else gc.Mode = GyroMode.Off;
+                if (settings != null)
+                {
+                    int sens = settings.GetInt("sensitivity", -1);
+                    if (sens > 0) gc.Sensitivity = Math.Max(0.2, Math.Min(4.0, sens / 100.0));
+                    int gb = settings.GetInt("gyro_button", -1);
+                    if (gb >= 0) gc.Activation = MapGyroButton(gb);
+                    int ax = settings.GetInt("gyro_axis", 0);
+                    gc.SteerAxis = ax == 1 ? GyroSteerAxis.Roll : GyroSteerAxis.Yaw;
+                    gc.Haptic = ParseHaptic(settings.GetInt("haptic_intensity", 0));
+                }
+            }
+        }
+
+        private static GyroActivation MapGyroButton(int valveId)
+        {
+            switch (valveId)
+            {
+                case 0: return GyroActivation.AlwaysOn;
+                case 1: return GyroActivation.LeftTriggerSoft;
+                case 2: return GyroActivation.RightTriggerSoft;
+                case 3: return GyroActivation.LeftTriggerFull;
+                case 4: return GyroActivation.RightTriggerFull;
+                case 5: return GyroActivation.LeftPadTouch;
+                case 6: return GyroActivation.RightPadTouch;
+                case 7: return GyroActivation.L1;
+                case 8: return GyroActivation.R1;
+                case 9: return GyroActivation.L4;
+                case 10: return GyroActivation.R4;
+                case 15: return GyroActivation.RightStickTouch;
+                case 16: return GyroActivation.LeftStickTouch;
+                default: return GyroActivation.RightPadTouch;
+            }
+        }
+
+        private static void MapSwitch(ActionSetConfig set, VdfNode inputs, string key, ControlSlot slot, Dictionary<string, string> presetNames, SteamImportResult res)
+        {
+            VdfNode node = inputs.Get(key);
+            if (node == null) return;
+            ButtonBinding b = ParseInputBinding(node, presetNames, res);
+            if (HasAnyBinding(b)) set.SetButton(slot, b);
+        }
+    }
+}
