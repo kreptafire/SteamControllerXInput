@@ -2,8 +2,10 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Threading;
 using System.Windows.Forms;
@@ -63,10 +65,12 @@ namespace SteamControllerXInputSetup
     internal static class InstallOps
     {
         public const string AppTitle = "Steam Controller (Xinput)";
-        public const string AppVersion = "1.3.1";
+        public const string AppVersion = "1.3.2";
         public const string Publisher = "kreptafire";
         public const string UninstallKeyName = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SteamControllerXInput";
         public const string OemKeyPath = @"System\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM\VID_045E&PID_028E";
+        public const string ViGEmDownloadUrl = "https://github.com/nefarius/ViGEmBus/releases/download/v1.22.0/ViGEmBus_1.22.0_x64_x86_arm64.exe";
+        public const string ViGEmExpectedSha256 = "89220A7865076B342892F98865F3499FB7C4CFD673159E89D352C360FD014C6A";
 
         public static string MachineInstallDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Steam Controller XInput"); } }
         public static string UserInstallDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Steam Controller XInput"); } }
@@ -143,8 +147,73 @@ namespace SteamControllerXInputSetup
             }
         }
 
-        public static void RunInstall(bool machineInstall, bool autostart, bool launchAfter, string gremlinPluginDir)
+        public static void DownloadAndInstallViGEm(Action<string> onStatus, bool silent)
         {
+            if (Native.IsViGEmInstalled()) return;
+            string tmpPath = Path.Combine(Path.GetTempPath(), "ViGEmBus_1.22.0_Setup.exe");
+            try
+            {
+                if (onStatus != null) onStatus("Downloading ViGEmBus v1.22.0...");
+                ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; // TLS 1.2 on .NET 4.0
+                using (WebClient wc = new WebClient())
+                {
+                    wc.Headers.Add("User-Agent", "SteamControllerXInput-Setup/" + AppVersion);
+                    wc.DownloadFile(ViGEmDownloadUrl, tmpPath);
+                }
+
+                if (onStatus != null) onStatus("Verifying ViGEmBus SHA-256 checksum...");
+                string actualHash;
+                using (FileStream fs = File.OpenRead(tmpPath))
+                using (SHA256 sha = SHA256.Create())
+                {
+                    actualHash = BitConverter.ToString(sha.ComputeHash(fs)).Replace("-", "").ToUpperInvariant();
+                }
+                if (!string.Equals(actualHash, ViGEmExpectedSha256, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("ViGEmBus download SHA-256 checksum mismatch.");
+
+                if (onStatus != null) onStatus("Installing ViGEmBus driver...");
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = tmpPath;
+                psi.Arguments = "/exenoui /qn /norestart";
+                psi.UseShellExecute = true;
+                if (!IsAdmin()) psi.Verb = "runas";
+                int exitCode = -1;
+                using (Process p = Process.Start(psi))
+                {
+                    if (p != null) { p.WaitForExit(); exitCode = p.ExitCode; }
+                }
+
+                for (int i = 0; i < 12; i++)
+                {
+                    if (Native.IsViGEmInstalled()) return;
+                    Thread.Sleep(250);
+                }
+
+                if (exitCode != 0 && !silent && !Native.IsViGEmInstalled())
+                {
+                    if (onStatus != null) onStatus("Running ViGEmBus setup wizard...");
+                    ProcessStartInfo psiUi = new ProcessStartInfo();
+                    psiUi.FileName = tmpPath;
+                    psiUi.UseShellExecute = true;
+                    if (!IsAdmin()) psiUi.Verb = "runas";
+                    using (Process p2 = Process.Start(psiUi))
+                    {
+                        if (p2 != null) p2.WaitForExit();
+                    }
+                }
+            }
+            finally
+            {
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            }
+        }
+
+        public static void RunInstall(bool machineInstall, bool autostart, bool launchAfter, string gremlinPluginDir, bool installViGEm, bool silent, Action<string> onStatus)
+        {
+            if (installViGEm && !Native.IsViGEmInstalled())
+                DownloadAndInstallViGEm(onStatus, silent);
+
+            if (onStatus != null) onStatus("Installing Steam Controller (Xinput)...");
             string dir = machineInstall ? MachineInstallDir : UserInstallDir;
             string exePath = Path.Combine(dir, "sc_xinput_bridge.exe");
             string pyPath = Path.Combine(dir, "steam_controller_triton.py");
@@ -271,10 +340,13 @@ namespace SteamControllerXInputSetup
     {
         private readonly RadioButton _rbMachine;
         private readonly RadioButton _rbUser;
+        private readonly CheckBox _chkViGEm;
         private readonly CheckBox _chkAutoStart;
         private readonly CheckBox _chkLaunch;
         private readonly CheckBox _chkGremlin;
         private readonly TextBox _txtGremlin;
+        private readonly Button _btnInstall;
+        private readonly Label _lblStatus;
 
         public SetupForm()
         {
@@ -299,21 +371,33 @@ namespace SteamControllerXInputSetup
             bool vigemOk = Native.IsViGEmInstalled();
             Controls.Add(new Label
             {
-                Text = vigemOk ? "ViGEmBus Driver: Installed (Ready)" : "ViGEmBus Driver: NOT FOUND (required to emulate Xbox 360)",
+                Text = vigemOk ? "ViGEmBus Driver: Installed (Ready)" : "ViGEmBus Driver: NOT FOUND (required)",
                 ForeColor = vigemOk ? Color.FromArgb(52, 211, 118) : Color.FromArgb(245, 166, 35),
                 Font = new Font("Segoe UI", 8.8f, FontStyle.Bold),
                 Location = new Point(18, 44),
-                Size = new Size(464, 20)
+                Size = new Size(vigemOk ? 464 : 268, 20)
             });
+
+            _chkViGEm = new CheckBox
+            {
+                Text = "Automatically download and install ViGEmBus driver (v1.22.0, signed)",
+                Checked = !vigemOk,
+                Visible = !vigemOk,
+                ForeColor = ForeColor,
+                Location = new Point(20, 66),
+                Size = new Size(460, 22)
+            };
+            Controls.Add(_chkViGEm);
 
             if (!vigemOk)
             {
                 LinkLabel lnk = new LinkLabel
                 {
-                    Text = "Download Nefarius ViGEmBus Driver",
+                    Text = "Download manually",
                     LinkColor = Color.FromArgb(96, 188, 255),
-                    Location = new Point(18, 64),
-                    Size = new Size(250, 18)
+                    Location = new Point(290, 44),
+                    Size = new Size(190, 18),
+                    TextAlign = ContentAlignment.MiddleRight
                 };
                 lnk.Click += (s, e) => Process.Start("https://github.com/nefarius/ViGEmBus/releases/latest");
                 Controls.Add(lnk);
@@ -352,7 +436,17 @@ namespace SteamControllerXInputSetup
             };
             Controls.AddRange(new Control[] { _chkAutoStart, _chkLaunch, _chkGremlin, _txtGremlin, btnBrowse });
 
-            Button btnInstall = new Button
+            _lblStatus = new Label
+            {
+                Text = "",
+                Location = new Point(18, 294),
+                Size = new Size(268, 20),
+                ForeColor = Color.FromArgb(96, 188, 255),
+                Font = new Font("Segoe UI", 8.5f)
+            };
+            Controls.Add(_lblStatus);
+
+            _btnInstall = new Button
             {
                 Text = "Install",
                 Location = new Point(292, 286),
@@ -372,31 +466,42 @@ namespace SteamControllerXInputSetup
                 ForeColor = ForeColor
             };
             btnCancel.Click += (s, e) => Close();
-            btnInstall.Click += OnInstallClick;
-            Controls.Add(btnInstall);
+            _btnInstall.Click += OnInstallClick;
+            Controls.Add(_btnInstall);
             Controls.Add(btnCancel);
+        }
+
+        private void SetStatus(string msg)
+        {
+            _lblStatus.Text = msg;
+            Application.DoEvents();
         }
 
         private void OnInstallClick(object sender, EventArgs e)
         {
             bool machine = _rbMachine.Checked;
+            bool installVigem = _chkViGEm.Checked;
             string gDir = _chkGremlin.Checked ? _txtGremlin.Text.Trim() : "";
             if (machine && !InstallOps.IsAdmin())
             {
-                string args = "/install-machine" + (_chkAutoStart.Checked ? "" : " /no-autostart") + (_chkLaunch.Checked ? "" : " /no-launch");
+                string args = "/install-machine" + (_chkAutoStart.Checked ? "" : " /no-autostart") + (_chkLaunch.Checked ? "" : " /no-launch") + (installVigem ? " /install-vigem" : "");
                 if (!string.IsNullOrEmpty(gDir)) args += " \"/gremlin-dir=" + gDir + "\"";
                 if (InstallOps.RelaunchElevated(args))
                     Close();
                 return;
             }
+            _btnInstall.Enabled = false;
             try
             {
-                InstallOps.RunInstall(machine, _chkAutoStart.Checked, _chkLaunch.Checked, gDir);
+                InstallOps.RunInstall(machine, _chkAutoStart.Checked, _chkLaunch.Checked, gDir, installVigem, false, SetStatus);
+                SetStatus("Installed!");
                 MessageBox.Show(this, "Installed successfully to:\n" + (machine ? InstallOps.MachineInstallDir : InstallOps.UserInstallDir), InstallOps.AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Information);
                 Close();
             }
             catch (Exception ex)
             {
+                _btnInstall.Enabled = true;
+                SetStatus("");
                 MessageBox.Show(this, "Install failed: " + ex.Message, InstallOps.AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
@@ -407,7 +512,7 @@ namespace SteamControllerXInputSetup
         [STAThread]
         private static int Main(string[] args)
         {
-            bool machineFlag = false, userFlag = false, uninstFlag = false, silent = false, autostart = true, launch = true;
+            bool machineFlag = false, userFlag = false, uninstFlag = false, silent = false, autostart = true, launch = true, installViGEm = false;
             string gremlinDir = "";
 
             foreach (string a in args)
@@ -419,6 +524,8 @@ namespace SteamControllerXInputSetup
                 else if (low == "/silent") silent = true;
                 else if (low == "/no-autostart") autostart = false;
                 else if (low == "/no-launch") launch = false;
+                else if (low == "/install-vigem") installViGEm = true;
+                else if (low == "/no-vigem") installViGEm = false;
                 else if (low.StartsWith("/gremlin-dir=")) gremlinDir = a.Substring("/gremlin-dir=".Length).Trim('"');
             }
 
@@ -443,13 +550,13 @@ namespace SteamControllerXInputSetup
                 bool machine = machineFlag;
                 if (machine && !InstallOps.IsAdmin())
                 {
-                    string passArgs = "/install-machine" + (silent ? " /silent" : "") + (autostart ? "" : " /no-autostart") + (launch ? "" : " /no-launch");
+                    string passArgs = "/install-machine" + (silent ? " /silent" : "") + (autostart ? "" : " /no-autostart") + (launch ? "" : " /no-launch") + (installViGEm ? " /install-vigem" : "");
                     if (!string.IsNullOrEmpty(gremlinDir)) passArgs += " \"/gremlin-dir=" + gremlinDir + "\"";
                     return InstallOps.RelaunchElevated(passArgs) ? 0 : 1;
                 }
                 try
                 {
-                    InstallOps.RunInstall(machine, autostart, launch, gremlinDir);
+                    InstallOps.RunInstall(machine, autostart, launch, gremlinDir, installViGEm, silent, null);
                     if (!silent)
                         MessageBox.Show("Installed successfully to:\n" + (machine ? InstallOps.MachineInstallDir : InstallOps.UserInstallDir), InstallOps.AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Information);
                     return 0;

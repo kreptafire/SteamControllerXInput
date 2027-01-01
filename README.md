@@ -16,7 +16,7 @@ Lightweight Windows **Xbox 360 ViGEmBus driver emulator**, **Steam Desktop Mode*
 - **Generic Joystick Gremlin Interpreter:** [gremlin/steam_controller_triton.py](gremlin/steam_controller_triton.py) reads extra hardware over localhost UDP (`127.0.0.1:41955`) and exposes `sys.modules["__sc_triton_bus__"]` (`subscribe`, `btn = bus["button"]; @btn("L4")`, `send_haptic`, `TrackballMouse`, `PlayerSpaceGyro`) so any game profile can consume extra paddles, pads, and gyro cleanly.
 
 ## Install
-Requires [Nefarius ViGEmBus](https://github.com/nefarius/ViGEmBus/releases/latest).
+Requires [Nefarius ViGEmBus](https://github.com/nefarius/ViGEmBus/releases/latest) — if it is missing, the Setup Wizard offers a pre-checked option to **automatically download, SHA-256 verify, and install signed ViGEmBus v1.22.0**.
 
 Download `SteamControllerXInput-Setup.exe` from **Releases** and choose:
 - **All Users (Machine Install):** `C:\Program Files\Steam Controller XInput\`
@@ -24,7 +24,7 @@ Download `SteamControllerXInput-Setup.exe` from **Releases** and choose:
 
 Per-user settings persist to `%APPDATA%\SteamControllerXInput\settings.ini`.
 
-CLI flags: `/install-machine`, `/install-user`, `/uninstall`, `/silent`, `/no-autostart`, `/no-launch`, `/gremlin-dir=<path>`.
+CLI flags: `/install-machine`, `/install-user`, `/uninstall`, `/silent`, `/install-vigem`, `/no-vigem`, `/no-autostart`, `/no-launch`, `/gremlin-dir=<path>`.
 
 ## Build from Source
 Zero external dependencies — builds with the .NET Framework 4.0 `csc.exe` included with Windows:
