@@ -231,6 +231,7 @@ namespace SCXInputBridge
             sb.Append(",\"description\":").Append(MiniJson.Esc(p.Description));
             sb.Append(",\"appExe\":").Append(MiniJson.Esc(p.AppExe));
             sb.Append(",\"importedSource\":").Append(MiniJson.Esc(p.ImportedSource));
+            sb.Append(",\"controllerType\":").Append(MiniJson.Esc(ControllerTypes.Normalize(p.ControllerType)));
             sb.Append(",\"builtIn\":").Append(p.BuiltIn ? "true" : "false");
             sb.Append(",\"actionSets\":[");
             for (int i = 0; i < p.ActionSets.Count; i++)
@@ -392,6 +393,7 @@ namespace SCXInputBridge
             p.Description = MiniJson.Str(d, "description", "");
             p.AppExe = MiniJson.Str(d, "appExe", "");
             p.ImportedSource = MiniJson.Str(d, "importedSource", "");
+            p.ControllerType = ControllerTypes.Normalize(MiniJson.Str(d, "controllerType", ControllerTypes.TypeSteamController));
             p.BuiltIn = MiniJson.Bool(d, "builtIn", false);
 
             List<object> sets = MiniJson.Arr(d, "actionSets");
@@ -569,6 +571,20 @@ namespace SCXInputBridge
         private volatile bool _running;
         private byte[] _htmlBytes;
         private byte[] _icoBytes;
+        private volatile string _pendingSelectDeviceId = "";
+        private volatile string _pendingSelectType = "";
+
+        public void RequestFocusDevice(string deviceId)
+        {
+            _pendingSelectDeviceId = deviceId ?? "";
+            _pendingSelectType = "";
+        }
+
+        public void RequestFocusType(string controllerType)
+        {
+            _pendingSelectType = ControllerTypes.Normalize(controllerType);
+            _pendingSelectDeviceId = "";
+        }
 
         public WebUiServer(DriverEngine engine, Action onOpenTester, Func<string> onBrowseVdf)
         {
@@ -685,15 +701,15 @@ namespace SCXInputBridge
                     {
                         Dictionary<string, object> d = MiniJson.Parse(body) as Dictionary<string, object>;
                         string id = MiniJson.Str(d, "id", "builtin_steam_desktop");
-                        _engine.Settings.SetActiveProfileId(id);
-                        _engine.ClearAutoProfileOverride();
+                        string devId = MiniJson.Str(d, "deviceId", "");
                         ControllerProfile p = _engine.Profiles.GetById(id);
+                        string cType = MiniJson.Str(d, "controllerType", p != null ? p.ControllerType : ControllerTypes.TypeSteamController);
+                        _engine.SelectDeviceProfile(string.IsNullOrEmpty(devId) ? null : devId, cType, id);
                         if (d != null && d.ContainsKey("setIndex"))
                         {
                             int si = MiniJson.Int(d, "setIndex", 0);
-                            _engine.SelectActionSet(p, si);
+                            _engine.SelectDeviceActionSet(string.IsNullOrEmpty(devId) ? null : devId, p, si);
                         }
-                        _engine.EnqueueToast("Layout: " + p.Name, "Set: " + _engine.ActiveActionSetName, Color.FromArgb(26, 159, 255));
                         WriteJson(ns, BuildStateJson());
                         return;
                     }
@@ -702,6 +718,7 @@ namespace SCXInputBridge
                         Dictionary<string, object> d = MiniJson.Parse(body) as Dictionary<string, object>;
                         ControllerProfile edited = ProfileJson.Deserialize(d);
                         if (edited == null) { WriteResp(ns, "400 Bad Request", "application/json", Encoding.UTF8.GetBytes("{\"error\":\"Invalid profile\"}"), "no-store"); return; }
+                        string devId = MiniJson.Str(d, "deviceId", "");
                         if (edited.BuiltIn || string.IsNullOrEmpty(edited.Id) || edited.Id.StartsWith("builtin_", StringComparison.OrdinalIgnoreCase))
                         {
                             string baseName = edited.Name.EndsWith("(Custom)", StringComparison.OrdinalIgnoreCase) ? edited.Name : (edited.Name + " (Custom)");
@@ -710,7 +727,12 @@ namespace SCXInputBridge
                             edited.BuiltIn = false;
                         }
                         _engine.Profiles.SaveProfile(edited);
-                        _engine.Settings.SetActiveProfileId(edited.Id);
+                        if (!string.IsNullOrEmpty(devId))
+                            _engine.SelectDeviceProfile(devId, edited.ControllerType, edited.Id);
+                        else if (edited.ControllerType == ControllerTypes.TypeSteamDeck)
+                            _engine.Settings.SetDeckActiveProfileId(edited.Id);
+                        else
+                            _engine.Settings.SetActiveProfileId(edited.Id);
                         WriteJson(ns, ProfileJson.Serialize(edited));
                         return;
                     }
@@ -718,19 +740,33 @@ namespace SCXInputBridge
                     {
                         Dictionary<string, object> d = MiniJson.Parse(body) as Dictionary<string, object>;
                         string mode = MiniJson.Str(d, "mode", "new");
-                        string name = MiniJson.Str(d, "name", mode == "duplicate" ? "Layout Copy" : "Custom Layout");
+                        string devId = MiniJson.Str(d, "deviceId", "");
+                        string cType = ControllerTypes.Normalize(MiniJson.Str(d, "controllerType", ControllerTypes.TypeSteamController));
+                        string targetType = ControllerTypes.Normalize(MiniJson.Str(d, "targetControllerType", cType));
+                        string name = MiniJson.Str(d, "name", (mode == "duplicate" || mode == "duplicate_for_type") ? "Layout Copy" : "Custom Layout");
                         ControllerProfile created;
-                        if (mode == "duplicate")
+                        if (mode == "duplicate_for_type")
+                        {
+                            ControllerProfile src = _engine.Profiles.GetById(MiniJson.Str(d, "sourceId", _engine.Settings.ActiveProfileId));
+                            created = src.CloneForType(_engine.Profiles.MakeSafeId(name), name, targetType);
+                        }
+                        else if (mode == "duplicate")
                         {
                             ControllerProfile src = _engine.Profiles.GetById(MiniJson.Str(d, "sourceId", _engine.Settings.ActiveProfileId));
                             created = src.Clone(_engine.Profiles.MakeSafeId(name), name);
                         }
                         else
                         {
-                            created = ProfilePresets.CreateDefaultXbox().Clone(_engine.Profiles.MakeSafeId(name), name);
+                            ControllerProfile preset = cType == ControllerTypes.TypeSteamDeck ? ProfilePresets.CreateDeckDefaultXbox() : ProfilePresets.CreateDefaultXbox();
+                            created = preset.CloneForType(_engine.Profiles.MakeSafeId(name), name, cType);
                         }
                         _engine.Profiles.SaveProfile(created);
-                        _engine.Settings.SetActiveProfileId(created.Id);
+                        if (!string.IsNullOrEmpty(devId) && mode != "duplicate_for_type")
+                            _engine.SelectDeviceProfile(devId, created.ControllerType, created.Id);
+                        else if (created.ControllerType == ControllerTypes.TypeSteamDeck)
+                            _engine.Settings.SetDeckActiveProfileId(created.Id);
+                        else
+                            _engine.Settings.SetActiveProfileId(created.Id);
                         WriteJson(ns, ProfileJson.Serialize(created));
                         return;
                     }
@@ -739,9 +775,23 @@ namespace SCXInputBridge
                         Dictionary<string, object> d = MiniJson.Parse(body) as Dictionary<string, object>;
                         string id = MiniJson.Str(d, "id", "");
                         bool ok = _engine.Profiles.DeleteProfile(id);
-                        if (ok && string.Equals(_engine.Settings.ActiveProfileId, id, StringComparison.OrdinalIgnoreCase))
-                            _engine.Settings.SetActiveProfileId("builtin_steam_desktop");
+                        if (ok)
+                        {
+                            if (string.Equals(_engine.Settings.ActiveProfileId, id, StringComparison.OrdinalIgnoreCase))
+                                _engine.Settings.SetActiveProfileId("builtin_steam_desktop");
+                            if (string.Equals(_engine.Settings.DeckActiveProfileId, id, StringComparison.OrdinalIgnoreCase))
+                                _engine.Settings.SetDeckActiveProfileId("builtin_deck_desktop");
+                        }
                         WriteJson(ns, "{\"ok\":" + (ok ? "true" : "false") + "}");
+                        return;
+                    }
+                    if (path == "/api/device/mode" && method == "POST")
+                    {
+                        Dictionary<string, object> d = MiniJson.Parse(body) as Dictionary<string, object>;
+                        string devId = MiniJson.Str(d, "deviceId", "");
+                        bool desk = MiniJson.Bool(d, "standaloneDesktop", false);
+                        _engine.SetDeviceStandaloneMode(string.IsNullOrEmpty(devId) ? null : devId, desk, true);
+                        WriteJson(ns, BuildStateJson());
                         return;
                     }
                     if (path == "/api/profiles/reload-steam-desktop" && method == "POST")
@@ -838,6 +888,12 @@ namespace SCXInputBridge
                                 _engine.Settings.SetTrackpadSensitivity(MiniJson.Num(d, "trackpadSensitivity", _engine.Settings.TrackpadSensitivity));
                             if (d.ContainsKey("leftPadScrollMode"))
                                 _engine.Settings.SetLeftPadScrollMode(MiniJson.ParseEnum(d, "leftPadScrollMode", _engine.Settings.LeftPadScrollMode));
+                            if (d.ContainsKey("remoteDeckEnabled"))
+                                _engine.Settings.SetRemoteDeckEnabled(MiniJson.Bool(d, "remoteDeckEnabled", _engine.Settings.RemoteDeckEnabled));
+                            if (d.ContainsKey("remoteDeckPin"))
+                                _engine.Settings.SetRemoteDeckPin(MiniJson.Str(d, "remoteDeckPin", ""));
+                            if (d.ContainsKey("remoteDeckVigemMode"))
+                                _engine.Settings.SetRemoteDeckViGEmMode(MiniJson.ParseEnum(d, "remoteDeckVigemMode", _engine.Settings.RemoteDeckViGEmMode));
                         }
                         WriteJson(ns, BuildStateJson());
                         return;
@@ -852,7 +908,8 @@ namespace SCXInputBridge
                     {
                         Dictionary<string, object> d = MiniJson.Parse(body) as Dictionary<string, object>;
                         byte side = (byte)Math.Max(0, Math.Min(2, MiniJson.Int(d, "side", 2)));
-                        _engine.TriggerTestHaptic(side, Protocol.HapticCmdClick, -3);
+                        string devId = MiniJson.Str(d, "deviceId", "");
+                        _engine.TriggerTestHaptic(side, Protocol.HapticCmdClick, -3, string.IsNullOrEmpty(devId) ? null : devId);
                         WriteJson(ns, "{\"ok\":true}");
                         return;
                     }
@@ -1002,7 +1059,57 @@ namespace SCXInputBridge
             sb.Append(",\"trackpadHaptics\":").Append(st.TrackpadHaptics ? "true" : "false");
             sb.Append(",\"trackpadSensitivity\":").Append(st.TrackpadSensitivity.ToString("0.00", CultureInfo.InvariantCulture));
             sb.Append(",\"leftPadScrollMode\":").Append(MiniJson.Esc(st.LeftPadScrollMode.ToString()));
-            sb.Append("},\"live\":{");
+            sb.Append(",\"remoteDeckEnabled\":").Append(st.RemoteDeckEnabled ? "true" : "false");
+            sb.Append(",\"remoteDeckPinSet\":").Append(!string.IsNullOrEmpty(st.RemoteDeckPin) ? "true" : "false");
+            sb.Append(",\"remoteDeckVigemMode\":").Append(MiniJson.Esc(st.RemoteDeckViGEmMode.ToString()));
+            sb.Append("},\"activeProfileByType\":{");
+            sb.Append("\"steam_controller\":").Append(MiniJson.Esc(st.ActiveProfileId ?? "builtin_steam_desktop"));
+            sb.Append(",\"steam_deck\":").Append(MiniJson.Esc(st.DeckActiveProfileId ?? "builtin_deck_desktop"));
+            sb.Append("},\"remoteDeck\":{");
+            sb.Append("\"enabled\":").Append(st.RemoteDeckEnabled ? "true" : "false");
+            sb.Append(",\"port\":").Append(Protocol.DeckStreamPort);
+            sb.Append(",\"deckGremlinPort\":").Append(Protocol.DeckGremlinPort);
+            sb.Append(",\"pinSet\":").Append(!string.IsNullOrEmpty(st.RemoteDeckPin) ? "true" : "false");
+            sb.Append(",\"vigemMode\":").Append(MiniJson.Esc(st.RemoteDeckViGEmMode.ToString()));
+            sb.Append(",\"externalX360Detected\":").Append(_engine.IsExternalX360Detected ? "true" : "false");
+            sb.Append(",\"deckGremlinConnected\":").Append(_engine.IsDeckGremlinConnected ? "true" : "false");
+            sb.Append("},\"pendingSelectDeviceId\":").Append(MiniJson.Esc(_pendingSelectDeviceId));
+            sb.Append(",\"pendingSelectType\":").Append(MiniJson.Esc(_pendingSelectType));
+            _pendingSelectDeviceId = "";
+            _pendingSelectType = "";
+            sb.Append(",\"devices\":[");
+            ControllerSessionSnapshot[] devs = _engine.GetDeviceSnapshots();
+            for (int i = 0; i < devs.Length; i++)
+            {
+                if (i > 0) sb.Append(',');
+                ControllerSessionSnapshot dv = devs[i];
+                sb.Append('{');
+                sb.Append("\"deviceId\":").Append(MiniJson.Esc(dv.DeviceId));
+                sb.Append(",\"kind\":").Append(MiniJson.Esc(dv.ControllerType));
+                sb.Append(",\"displayName\":").Append(MiniJson.Esc(dv.DisplayName));
+                sb.Append(",\"transport\":").Append(MiniJson.Esc(dv.TransportLabel));
+                sb.Append(",\"endpoint\":").Append(MiniJson.Esc(dv.EndpointInfo));
+                sb.Append(",\"connected\":").Append(dv.Connected ? "true" : "false");
+                sb.Append(",\"batteryPct\":").Append(dv.BatteryPct);
+                sb.Append(",\"vigemPlugged\":").Append(dv.VigemPlugged ? "true" : "false");
+                sb.Append(",\"vigemSerial\":").Append(dv.VigemSerial);
+                sb.Append(",\"vigemName\":").Append(MiniJson.Esc(dv.VigemName));
+                sb.Append(",\"vigemSuppressedByExternal\":").Append(dv.VigemSuppressedByExternal ? "true" : "false");
+                sb.Append(",\"externalFlagFromRemote\":").Append(dv.ExternalFlagFromRemote ? "true" : "false");
+                sb.Append(",\"standaloneDesktop\":").Append(dv.StandaloneDesktop ? "true" : "false");
+                sb.Append(",\"desktopActiveNow\":").Append(dv.DesktopActiveNow ? "true" : "false");
+                sb.Append(",\"activeProfileId\":").Append(MiniJson.Esc(dv.ActiveProfileId));
+                sb.Append(",\"activeProfileName\":").Append(MiniJson.Esc(dv.ActiveProfileName));
+                sb.Append(",\"activeActionSetName\":").Append(MiniJson.Esc(dv.ActiveActionSetName));
+                sb.Append(",\"activeActionSetIndex\":").Append(dv.ActiveActionSetIndex);
+                sb.Append(",\"hidHz\":").Append(dv.HidHz);
+                sb.Append(",\"live\":{\"hasData\":").Append(dv.HasLiveState ? "true" : "false");
+                sb.Append(",\"buttons\":").Append(dv.HasLiveState ? dv.LiveState.Buttons.ToString(CultureInfo.InvariantCulture) : "0");
+                sb.Append(",\"trigL\":").Append(dv.HasLiveState ? Protocol.MapTriggerToByte(dv.LiveState.TrigL) : 0);
+                sb.Append(",\"trigR\":").Append(dv.HasLiveState ? Protocol.MapTriggerToByte(dv.LiveState.TrigR) : 0);
+                sb.Append("}}");
+            }
+            sb.Append("],\"live\":{");
             sb.Append("\"hasData\":").Append(hasRaw ? "true" : "false");
             sb.Append(",\"buttons\":").Append(hasRaw ? raw.Buttons.ToString(CultureInfo.InvariantCulture) : "0");
             sb.Append(",\"trigL\":").Append(hasRaw ? Protocol.MapTriggerToByte(raw.TrigL) : 0);
@@ -1127,10 +1234,11 @@ namespace SCXInputBridge
 
         public static void OpenConfigurator(string hash)
         {
-            if (string.IsNullOrEmpty(hash) && FocusExistingWindow())
+            string h = hash ?? "";
+            if ((string.IsNullOrEmpty(h) || h.StartsWith("#device=", StringComparison.OrdinalIgnoreCase) || h.StartsWith("#type=", StringComparison.OrdinalIgnoreCase)) && FocusExistingWindow())
                 return;
 
-            string url = "http://127.0.0.1:" + WebUiServer.Port + "/" + (hash ?? "");
+            string url = "http://127.0.0.1:" + WebUiServer.Port + "/" + h;
             string uiData = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "SteamControllerXInput",

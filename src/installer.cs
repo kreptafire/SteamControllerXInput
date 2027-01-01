@@ -65,10 +65,12 @@ namespace SteamControllerXInputSetup
     internal static class InstallOps
     {
         public const string AppTitle = "Steam Controller (Xinput)";
-        public const string AppVersion = "1.3.2";
+        public const string DeckTitle = "Steam Deck (Xinput)";
+        public const string AppVersion = "1.4.0";
         public const string Publisher = "kreptafire";
         public const string UninstallKeyName = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SteamControllerXInput";
         public const string OemKeyPath = @"System\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM\VID_045E&PID_028E";
+        public const string OemDeckKeyPath = @"System\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM\VID_045E&PID_02A1";
         public const string ViGEmDownloadUrl = "https://github.com/nefarius/ViGEmBus/releases/download/v1.22.0/ViGEmBus_1.22.0_x64_x86_arm64.exe";
         public const string ViGEmExpectedSha256 = "89220A7865076B342892F98865F3499FB7C4CFD673159E89D352C360FD014C6A";
 
@@ -134,6 +136,8 @@ namespace SteamControllerXInputSetup
             {
                 using (RegistryKey k = Registry.CurrentUser.CreateSubKey(OemKeyPath))
                     if (k != null) k.SetValue("OEMName", AppTitle, RegistryValueKind.String);
+                using (RegistryKey k = Registry.CurrentUser.CreateSubKey(OemDeckKeyPath))
+                    if (k != null) k.SetValue("OEMName", DeckTitle, RegistryValueKind.String);
             }
             catch { }
             if (includeMachine)
@@ -142,6 +146,8 @@ namespace SteamControllerXInputSetup
                 {
                     using (RegistryKey k = Registry.LocalMachine.CreateSubKey(OemKeyPath))
                         if (k != null) k.SetValue("OEMName", AppTitle, RegistryValueKind.String);
+                    using (RegistryKey k = Registry.LocalMachine.CreateSubKey(OemDeckKeyPath))
+                        if (k != null) k.SetValue("OEMName", DeckTitle, RegistryValueKind.String);
                 }
                 catch { }
             }

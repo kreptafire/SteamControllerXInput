@@ -349,6 +349,7 @@ input[type=range]::-webkit-slider-thumb {
     <button class="btn btn-sm" onclick="openTester()">Hardware Tester</button>
     <button class="btn btn-sm" onclick="openDriverSettings()">&#9881; Driver</button>
   </div>
+  <div id="devStrip" style="display:flex;align-items:center;gap:8px;padding:7px 22px;background:rgba(12,17,24,0.72);border-bottom:1px solid rgba(255,255,255,0.06);flex-wrap:wrap"></div>
 
   <div class="main">
     <!-- ==================== SUMMARY VIEW ==================== -->
@@ -357,7 +358,7 @@ input[type=range]::-webkit-slider-thumb {
         <div class="sec-label">Current Layout</div>
         <div class="layout-hero">
           <div class="hero-art">
-            <img src="/steam-asset/controller/controller_config_controller_triton.svg" onerror="this.onerror=null;this.src='/app.ico';" alt="Steam Controller">
+            <img id="sumHeroImg" src="/steam-asset/controller/controller_config_controller_triton.svg" onerror="this.onerror=null;this.src='/app.ico';" alt="Controller">
           </div>
           <div class="hero-info">
             <h1 class="hero-title" id="sumTitle">Steam Desktop Configuration</h1>
@@ -497,6 +498,9 @@ var APP = {
   profiles: [],
   steamConfigs: [],
   activeProfile: null,
+  selectedDeviceId: '',
+  selectedControllerType: 'steam_controller',
+  browseTypeFilter: 'current',
   setIdx: 0,
   view: 'summary',
   editCat: 'Buttons',
@@ -508,6 +512,79 @@ var APP = {
   kbMods: { ctrl: false, shift: false, alt: false, win: false },
   capturingKey: false
 };
+
+function controllerSvgForType(t) {
+  return t === 'steam_deck'
+    ? '/steam-asset/controller/controller_config_controller_steam_deck.svg'
+    : '/steam-asset/controller/controller_config_controller_triton.svg';
+}
+
+function typeLabel(t) {
+  return t === 'steam_deck' ? 'Steam Deck' : 'Steam Controller';
+}
+
+function activeProfileIdForSelection() {
+  var s = APP.state;
+  if (!s) return APP.selectedControllerType === 'steam_deck' ? 'builtin_deck_desktop' : 'builtin_steam_desktop';
+  if (APP.selectedDeviceId && s.devices) {
+    var d = s.devices.find(function(x) { return x.deviceId === APP.selectedDeviceId; });
+    if (d && d.activeProfileId) return d.activeProfileId;
+  }
+  if (s.activeProfileByType && s.activeProfileByType[APP.selectedControllerType])
+    return s.activeProfileByType[APP.selectedControllerType];
+  return APP.selectedControllerType === 'steam_deck' ? 'builtin_deck_desktop' : (s.activeProfileId || 'builtin_steam_desktop');
+}
+
+function renderDeviceStrip() {
+  var el = document.getElementById('devStrip');
+  if (!el || !APP.state) return;
+  var devs = APP.state.devices || [];
+  var anySc = devs.some(function(d) { return d.kind === 'steam_controller'; });
+  var anyDeck = devs.some(function(d) { return d.kind === 'steam_deck'; });
+  var html = '<span style="font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin-right:4px">Controllers</span>';
+
+  devs.forEach(function(d) {
+    var active = (APP.selectedDeviceId === d.deviceId);
+    var dotCol = !d.connected ? '#64748b' : (d.vigemSuppressedByExternal ? '#38bdf8' : (d.desktopActiveNow ? '#8b5cf6' : '#34d399'));
+    var badge = !d.connected ? 'Sleeping' : (d.vigemSuppressedByExternal ? 'UDP Only' : (d.vigemPlugged ? ('ViGEm #' + d.vigemSerial) : 'Connecting'));
+    var batt = (d.batteryPct >= 1 && d.batteryPct <= 100) ? (' • ' + d.batteryPct + '%') : '';
+    html += '<button class="pill ' + (active ? 'active' : '') + '" style="display:inline-flex;align-items:center;gap:6px;padding:4px 11px;font-size:12px" onclick="selectControllerTarget(\'' + esc(d.deviceId) + '\',\'' + esc(d.kind) + '\')">' +
+      '<span style="width:7px;height:7px;border-radius:50%;background:' + dotCol + ';display:inline-block"></span>' +
+      '<span>' + esc(d.displayName) + '</span>' +
+      '<span style="color:var(--muted);font-size:10.5px">' + esc(d.transport + batt + ' • ' + badge) + '</span></button>';
+  });
+
+  if (!anySc) {
+    var scAct = (!APP.selectedDeviceId && APP.selectedControllerType === 'steam_controller');
+    html += '<button class="pill ' + (scAct ? 'active' : '') + '" style="display:inline-flex;align-items:center;gap:6px;padding:4px 11px;font-size:12px;opacity:' + (scAct ? '1' : '0.78') + '" onclick="selectControllerTarget(\'\',\'steam_controller\')">' +
+      '<span style="width:7px;height:7px;border-radius:50%;background:#64748b;display:inline-block"></span>' +
+      '<span>Steam Controller</span><span style="color:var(--muted);font-size:10.5px">Offline • Profiles</span></button>';
+  }
+  if (!anyDeck) {
+    var dkAct = (!APP.selectedDeviceId && APP.selectedControllerType === 'steam_deck');
+    html += '<button class="pill ' + (dkAct ? 'active' : '') + '" style="display:inline-flex;align-items:center;gap:6px;padding:4px 11px;font-size:12px;opacity:' + (dkAct ? '1' : '0.78') + '" onclick="selectControllerTarget(\'\',\'steam_deck\')">' +
+      '<span style="width:7px;height:7px;border-radius:50%;background:#64748b;display:inline-block"></span>' +
+      '<span>Steam Deck</span><span style="color:var(--muted);font-size:10.5px">Offline • Profiles</span></button>';
+  }
+  el.innerHTML = html;
+}
+
+function selectControllerTarget(devId, cType) {
+  APP.selectedDeviceId = devId || '';
+  APP.selectedControllerType = cType === 'steam_deck' ? 'steam_deck' : 'steam_controller';
+  var selId = activeProfileIdForSelection();
+  var found = APP.profiles.find(function(p) { return p.id === selId; }) ||
+              APP.profiles.find(function(p) { return p.controllerType === APP.selectedControllerType; }) ||
+              APP.profiles[0];
+  if (found) {
+    APP.activeProfile = cloneObj(found);
+    APP.setIdx = 0;
+    APP.dirty = false;
+  }
+  renderDeviceStrip();
+  fillQuickProfileSelect();
+  renderCurrentView();
+}
 
 var GLYPHS = {
   A: 'shared_color_button_a.svg', B: 'shared_color_button_b.svg',
@@ -599,8 +676,15 @@ function markDirty() {
 
 // ==================== BOOT & POLL ====================
 async function boot() {
+  var h = location.hash || '';
+  if (h.indexOf('#device=') === 0) APP.selectedDeviceId = decodeURIComponent(h.substring(8));
+  else if (h.indexOf('#type=') === 0) APP.selectedControllerType = decodeURIComponent(h.substring(6)) === 'steam_deck' ? 'steam_deck' : 'steam_controller';
   await Promise.all([refreshState(), loadProfiles()]);
-  if (location.hash === '#browse') openBrowse('Steam Game Configs');
+  if (APP.selectedDeviceId && APP.state && APP.state.devices) {
+    var d = APP.state.devices.find(function(x) { return x.deviceId === APP.selectedDeviceId; });
+    if (d) selectControllerTarget(d.deviceId, d.kind);
+  }
+  if (h === '#browse') openBrowse('Steam Game Configs');
   setInterval(refreshState, 900);
   document.addEventListener('keydown', onGlobalKey);
 }
@@ -609,22 +693,43 @@ async function refreshState() {
   try {
     APP.state = await api('/api/state');
     var s = APP.state;
+    if (s.pendingSelectDeviceId) {
+      var target = (s.devices || []).find(function(x) { return x.deviceId === s.pendingSelectDeviceId; });
+      if (target) selectControllerTarget(target.deviceId, target.kind);
+    } else if (s.pendingSelectType) {
+      selectControllerTarget('', s.pendingSelectType);
+    }
+    var devs = s.devices || [];
+    if (APP.selectedDeviceId && !devs.some(function(x) { return x.deviceId === APP.selectedDeviceId; })) {
+      APP.selectedDeviceId = '';
+    }
+    renderDeviceStrip();
     var dot = document.getElementById('hwDot');
     var txt = document.getElementById('hwText');
     dot.className = 'hw-dot';
-    if (s.steamYielded) { dot.classList.add('yield'); txt.textContent = 'Yielded to Steam'; }
-    else if (!s.hidConnected) { txt.textContent = 'Controller Sleeping • XInput Off'; }
-    else if (s.desktopActiveNow) { dot.classList.add('desk'); txt.textContent = s.hidPidLabel + (s.batteryPct <= 100 ? ' • ' + s.batteryPct + '%' : '') + ' • Desktop'; }
-    else { dot.classList.add('on'); txt.textContent = s.hidPidLabel + (s.batteryPct <= 100 ? ' • ' + s.batteryPct + '%' : '') + ' • Controller'; }
-    document.getElementById('footProfile').textContent = s.activeProfileName + ' [' + (s.activeActionSetName || 'Default') + ']';
-    document.getElementById('footPerf').textContent = s.hidConnected ? (s.hidHz + ' Hz • ' + s.latAvgUs + ' us') : 'Waiting for controller';
+    var connCount = devs.filter(function(d) { return d.connected; }).length;
+    if (connCount > 1) {
+      dot.classList.add('on');
+      txt.textContent = connCount + ' Controllers Active';
+    } else if (s.steamYielded) { dot.classList.add('yield'); txt.textContent = 'Yielded to Steam'; }
+    else if (connCount === 0) { txt.textContent = 'Controllers Sleeping • XInput Off'; }
+    else {
+      var first = devs.find(function(d) { return d.connected; });
+      if (first && first.vigemSuppressedByExternal) { dot.classList.add('desk'); txt.textContent = first.displayName + ' • UDP Only'; }
+      else if (first && first.desktopActiveNow) { dot.classList.add('desk'); txt.textContent = first.displayName + ' • Desktop'; }
+      else { dot.classList.add('on'); txt.textContent = (first ? first.displayName : s.hidPidLabel) + (first && first.batteryPct <= 100 ? ' • ' + first.batteryPct + '%' : ''); }
+    }
+    document.getElementById('footProfile').textContent = (APP.activeProfile ? APP.activeProfile.name : s.activeProfileName) + ' [' + (APP.activeProfile && APP.activeProfile.actionSets[APP.setIdx] ? APP.activeProfile.actionSets[APP.setIdx].name : 'Default') + ']';
+    document.getElementById('footPerf').textContent = connCount > 0 ? (s.hidHz + ' Hz • ' + s.latAvgUs + ' us') : 'Waiting for controller';
   } catch (e) {}
 }
 
 async function loadProfiles() {
   APP.profiles = await api('/api/profiles');
-  var selId = (APP.state && APP.state.activeProfileId) || 'builtin_steam_desktop';
-  var found = APP.profiles.find(function(p) { return p.id === selId; }) || APP.profiles[0];
+  var selId = activeProfileIdForSelection();
+  var found = APP.profiles.find(function(p) { return p.id === selId; }) ||
+              APP.profiles.find(function(p) { return p.controllerType === APP.selectedControllerType; }) ||
+              APP.profiles[0];
   APP.activeProfile = cloneObj(found);
   APP.dirty = false;
   fillQuickProfileSelect();
@@ -633,23 +738,31 @@ async function loadProfiles() {
 
 function fillQuickProfileSelect() {
   var sel = document.getElementById('quickProfileSel');
-  sel.innerHTML = APP.profiles.map(function(p) {
-    return '<option value="' + esc(p.id) + '"' + (APP.activeProfile && p.id === APP.activeProfile.id ? ' selected' : '') + '>' + esc(p.name) + (p.builtIn ? ' ★' : '') + '</option>';
-  }).join('');
+  var curType = APP.selectedControllerType;
+  var same = APP.profiles.filter(function(p) { return p.controllerType === curType || p.controllerType === 'any'; });
+  var other = APP.profiles.filter(function(p) { return p.controllerType !== curType && p.controllerType !== 'any'; });
+  function opt(p) {
+    var tag = p.controllerType === 'steam_deck' ? ' [Deck]' : ' [SC]';
+    return '<option value="' + esc(p.id) + '"' + (APP.activeProfile && p.id === APP.activeProfile.id ? ' selected' : '') + '>' + esc(p.name) + (p.builtIn ? ' ★' : '') + tag + '</option>';
+  }
+  sel.innerHTML =
+    '<optgroup label="' + esc(typeLabel(curType)) + ' Layouts">' + same.map(opt).join('') + '</optgroup>' +
+    (other.length ? '<optgroup label="Other Controller Types">' + other.map(opt).join('') + '</optgroup>' : '');
 }
 
 async function selectProfileById(id) {
-  await postJson('/api/profiles/select', { id: id, setIndex: 0 });
   var found = APP.profiles.find(function(p) { return p.id === id; });
+  var cType = found ? found.controllerType : APP.selectedControllerType;
+  await postJson('/api/profiles/select', { id: id, deviceId: APP.selectedDeviceId, controllerType: cType, setIndex: 0 });
   if (found) { APP.activeProfile = cloneObj(found); APP.setIdx = 0; APP.dirty = false; }
   fillQuickProfileSelect();
   renderCurrentView();
-  toast('Active layout: ' + APP.activeProfile.name, 'var(--blue)');
+  toast('Active layout: ' + (APP.activeProfile ? APP.activeProfile.name : id), 'var(--blue)');
 }
 
 async function selectActionSet(idx) {
   APP.setIdx = idx;
-  await postJson('/api/profiles/select', { id: APP.activeProfile.id, setIndex: idx });
+  await postJson('/api/profiles/select', { id: APP.activeProfile.id, deviceId: APP.selectedDeviceId, controllerType: APP.selectedControllerType, setIndex: idx });
   renderCurrentView();
 }
 
@@ -673,10 +786,13 @@ function renderSummary() {
   var s = curSet();
   if (!p || !s) return;
   document.getElementById('sumTitle').textContent = p.name;
-  document.getElementById('sumDesc').textContent = p.description || 'Custom Steam Controller (Xinput) layout.';
+  document.getElementById('sumDesc').textContent = p.description || 'Custom controller layout.';
+  var heroImg = document.getElementById('sumHeroImg');
+  if (heroImg) heroImg.src = controllerSvgForType(APP.selectedControllerType);
 
   var meta = [];
-  if (p.id === 'builtin_steam_desktop') meta.push('<span class="tag tag-green">Default • Synced from Steam</span>');
+  meta.push('<span class="tag">' + esc(typeLabel(p.controllerType || APP.selectedControllerType)) + '</span>');
+  if (p.id === 'builtin_steam_desktop' || p.id === 'builtin_deck_desktop') meta.push('<span class="tag tag-green">Default • Synced from Steam</span>');
   if (p.importedSource) meta.push('<span class="tag" title="' + esc(p.importedSource) + '">Source: ' + esc(p.importedSource.split(/[\\/]/).pop()) + '</span>');
   if (p.appExe) meta.push('<span class="tag tag-blue">Auto-Switch: ' + esc(p.appExe) + '</span>');
   meta.push('<span class="tag">' + p.actionSets.length + ' Action Set(s)</span>');
@@ -814,8 +930,10 @@ function renderButtonsCat(s) {
     cmdRowHtml('L5', 'L5 Grip', 'Lower Left', s.buttons.L5, 'buttons.L5') +
     cmdRowHtml('R4', 'R4 Grip', 'Upper Right', s.buttons.R4, 'buttons.R4') +
     cmdRowHtml('R5', 'R5 Grip', 'Lower Right', s.buttons.R5, 'buttons.R5') +
-    cmdRowHtml('LGrip', 'Left Grip Touch', 'Capacitive', s.buttons.LeftGripTouch, 'buttons.LeftGripTouch') +
-    cmdRowHtml('RGrip', 'Right Grip Touch', 'Capacitive', s.buttons.RightGripTouch, 'buttons.RightGripTouch') +
+    (APP.selectedControllerType === 'steam_deck' ? '' : (
+      cmdRowHtml('LGrip', 'Left Grip Touch', 'Capacitive (Triton)', s.buttons.LeftGripTouch, 'buttons.LeftGripTouch') +
+      cmdRowHtml('RGrip', 'Right Grip Touch', 'Capacitive (Triton)', s.buttons.RightGripTouch, 'buttons.RightGripTouch')
+    )) +
     '</div>';
 }
 
@@ -916,10 +1034,14 @@ function renderGyroCat(s) {
 }
 
 function renderActionSetsCat(p) {
-  return '<div class="detail-head"><h2 class="detail-title">Action Sets</h2><button class="btn btn-sm btn-primary" onclick="addActionSetPrompt()">+ Add Action Set</button></div><div class="os-list">' +
+  var hasCopiedSet = !!localStorage.getItem('scx_copied_action_set');
+  return '<div class="detail-head"><h2 class="detail-title">Action Sets</h2><div style="display:flex;gap:8px">' +
+    (hasCopiedSet ? '<button class="btn btn-sm" onclick="pasteActionSetFromClip()">Paste Set</button>' : '') +
+    '<button class="btn btn-sm btn-primary" onclick="addActionSetPrompt()">+ Add Action Set</button></div></div><div class="os-list">' +
     p.actionSets.map(function(as, i) {
       return '<div class="os-row"><div class="os-row-label">' + esc(as.name) + (i === APP.setIdx ? ' <span class="tag tag-green">Active</span>' : '') + '</div>' +
         '<button class="btn btn-sm" onclick="selectActionSet(' + i + ')">Activate</button>' +
+        '<button class="btn btn-sm" onclick="copyActionSetToClip(' + i + ')">Copy Set</button>' +
         '<button class="btn btn-sm" onclick="renameActionSet(' + i + ')">Rename</button>' +
         (p.actionSets.length > 1 ? '<button class="btn btn-sm btn-danger" onclick="removeActionSet(' + i + ')">Delete</button>' : '') +
         '</div>';
@@ -928,14 +1050,23 @@ function renderActionSetsCat(p) {
 
 function renderDriverCat() {
   var st = (APP.state && APP.state.settings) || {};
+  var rd = (APP.state && APP.state.remoteDeck) || {};
   var swOpts = ['HoldHamburger','HoldView','HoldSteam','HoldQam','ChordSteamHamburger','ChordQamHamburger','ChordBackStart','ChordL4R4','Disabled'];
-  return '<div class="detail-head"><h2 class="detail-title">Driver &amp; Mode Switch</h2></div><div class="os-list">' +
+  var vmOpts = [['Auto','Auto (Suppress ViGEm if Apollo/Sunshine Active)'],['Always','Always Create Steam Deck (Xinput)'],['Never','Augmented UDP Only (No ViGEm 360)']];
+  var devArg = APP.selectedDeviceId ? (',deviceId:\'' + esc(APP.selectedDeviceId) + '\'') : '';
+  return '<div class="detail-head"><h2 class="detail-title">Driver &amp; Mode Switch</h2></div><div class="os-list" style="margin-bottom:18px">' +
     '<div class="os-row"><div class="os-row-label">Desktop / Controller Switch</div><select class="os-select" onchange="updateSetting(\'desktopSwitch\',this.value)">' + swOpts.map(function(o){ return '<option value="'+o+'"'+(o===st.desktopSwitch?' selected':'')+'>'+o+'</option>'; }).join('') + '</select></div>' +
     '<div class="os-row"><div class="os-row-label">Hold Delay (ms)</div><select class="os-select" onchange="updateSetting(\'desktopSwitchHoldMs\',+this.value)"><option value="500"'+(st.desktopSwitchHoldMs===500?' selected':'')+'>500 ms</option><option value="850"'+(st.desktopSwitchHoldMs===850?' selected':'')+'>850 ms</option><option value="1200"'+(st.desktopSwitchHoldMs===1200?' selected':'')+'>1200 ms</option></select></div>' +
     '<div class="os-row"><div class="os-row-label">Show HUD Mode Toasts</div><div class="toggle ' + (st.showModeToasts ? 'on' : '') + '" onclick="updateSetting(\'showModeToasts\',!APP.state.settings.showModeToasts)"></div></div>' +
     '<div class="os-row"><div class="os-row-label">Auto-Switch Layouts by Focused App (.exe)</div><div class="toggle ' + (st.autoSwitchProfiles ? 'on' : '') + '" onclick="updateSetting(\'autoSwitchProfiles\',!APP.state.settings.autoSwitchProfiles)"></div></div>' +
-    '<div class="os-row"><div class="os-row-label">Yield to Steam (Auto-Pause when Steam opens)</div><div class="toggle ' + (st.yieldToSteam ? 'on' : '') + '" onclick="updateSetting(\'yieldToSteam\',!APP.state.settings.yieldToSteam)"></div></div>' +
-    '<div class="os-row"><div class="os-row-label">Test Haptics</div><div style="display:flex;gap:8px"><button class="btn btn-sm" onclick="postJson(\'/api/haptic-test\',{side:0})">Left</button><button class="btn btn-sm" onclick="postJson(\'/api/haptic-test\',{side:1})">Right</button><button class="btn btn-sm" onclick="postJson(\'/api/haptic-test\',{side:2})">Both</button></div></div>' +
+    '<div class="os-row"><div class="os-row-label">Yield to Steam (Auto-Pause local HID when Steam opens)</div><div class="toggle ' + (st.yieldToSteam ? 'on' : '') + '" onclick="updateSetting(\'yieldToSteam\',!APP.state.settings.yieldToSteam)"></div></div>' +
+    '<div class="os-row"><div class="os-row-label">Test Haptics (' + esc(typeLabel(APP.selectedControllerType)) + ')</div><div style="display:flex;gap:8px"><button class="btn btn-sm" onclick="postJson(\'/api/haptic-test\',{side:0' + devArg + '})">Left</button><button class="btn btn-sm" onclick="postJson(\'/api/haptic-test\',{side:1' + devArg + '})">Right</button><button class="btn btn-sm" onclick="postJson(\'/api/haptic-test\',{side:2' + devArg + '})">Both</button></div></div>' +
+    '</div>' +
+    '<div class="sec-label">Remote Steam Deck (UDP :' + (rd.port || 41957) + ')</div><div class="os-list">' +
+    '<div class="os-row"><div class="os-row-label">Enable Remote Steam Deck Receiver<span class="os-row-sub">Listens on UDP 0.0.0.0:' + (rd.port || 41957) + ' • Feeds :41955 (auto) &amp; :' + (rd.deckGremlinPort || 41958) + '</span></div><div class="toggle ' + (rd.enabled !== false ? 'on' : '') + '" onclick="updateSetting(\'remoteDeckEnabled\',!(APP.state.remoteDeck && APP.state.remoteDeck.enabled))"></div></div>' +
+    '<div class="os-row"><div class="os-row-label">Virtual Xbox 360 Mode</div><select class="os-select" onchange="updateSetting(\'remoteDeckVigemMode\',this.value)">' + vmOpts.map(function(o){ return '<option value="'+o[0]+'"'+(o[0]===rd.vigemMode?' selected':'')+'>'+esc(o[1])+'</option>'; }).join('') + '</select></div>' +
+    '<div class="os-row"><div class="os-row-label">Pairing PIN (Optional)<span class="os-row-sub">' + (rd.pinSet ? 'PIN currently enabled (leave blank to clear)' : 'No PIN required') + '</span></div><div style="display:flex;gap:8px"><input id="rdPinInput" type="password" class="search-input" style="width:140px" placeholder="Enter PIN..."><button class="btn btn-sm btn-primary" onclick="updateSetting(\'remoteDeckPin\',document.getElementById(\'rdPinInput\').value);toast(\'Pairing PIN updated\',\'var(--blue)\')">Save</button></div></div>' +
+    '<div class="os-row"><div class="os-row-label">Status</div><div style="font-size:12px;color:var(--muted)">External 360 Detected: <strong style="color:' + (rd.externalX360Detected ? '#38bdf8' : 'var(--text)') + '">' + (rd.externalX360Detected ? 'YES (Apollo/Sunshine)' : 'No') + '</strong> • Deck Bus :41958: <strong>' + (rd.deckGremlinConnected ? 'CONNECTED' : 'Ready') + '</strong></div></div>' +
     '</div>';
 }
 
@@ -1197,7 +1328,7 @@ function renderViewLayout() {
   }
   var st = document.getElementById('vlStage');
   st.innerHTML =
-    '<img class="vl-hero-img" src="/steam-asset/controller/controller_config_controller_triton.svg" onerror="this.style.opacity=0.15">' +
+    '<img class="vl-hero-img" src="' + controllerSvgForType(APP.selectedControllerType) + '" onerror="this.style.opacity=0.15">' +
     box(16, 16, 'L2 Trigger', [['Analog', prettyMode(s.leftTrigger.analogMode)], ['Soft Pull', bindingSummary(s.leftTrigger.softPull).text], ['Full Pull', bindingSummary(s.leftTrigger.fullPull).text]], 'Triggers', s.leftTrigger.analogMode==='UdpPlugin') +
     box(800, 16, 'R2 Trigger', [['Analog', prettyMode(s.rightTrigger.analogMode)], ['Soft Pull', bindingSummary(s.rightTrigger.softPull).text], ['Full Pull', bindingSummary(s.rightTrigger.fullPull).text]], 'Triggers', s.rightTrigger.analogMode==='UdpPlugin') +
     box(16, 118, 'L1 / System', [['L1', bindingSummary(s.buttons.L1).text], ['Menu', bindingSummary(s.buttons.Menu).text], ['STEAM', bindingSummary(s.buttons.Steam).text]], 'Buttons') +
@@ -1231,9 +1362,17 @@ function renderBrowseList() {
   var q = (document.getElementById('browseSearch').value || '').toLowerCase().trim();
   var listEl = document.getElementById('browseList');
   var items = [];
+  var filterHtml = '';
   if (APP.browseTab === 'Your Layouts') {
-    items = APP.profiles.map(function(p) {
-      return { local:true, id:p.id, title:p.name, sub:p.description || (p.appExe ? 'Auto: '+p.appExe : 'Saved Layout'), badge:p.builtIn ? 'Built-in' : 'User', raw:p };
+    filterHtml = '<div style="display:flex;gap:6px;margin-bottom:10px">' +
+      '<span class="pill ' + (APP.browseTypeFilter === 'current' ? 'active' : '') + '" onclick="APP.browseTypeFilter=\'current\';renderBrowseList()">' + esc(typeLabel(APP.selectedControllerType)) + ' Only</span>' +
+      '<span class="pill ' + (APP.browseTypeFilter === 'all' ? 'active' : '') + '" onclick="APP.browseTypeFilter=\'all\';renderBrowseList()">All Types</span></div>';
+    var srcProfs = APP.browseTypeFilter === 'current'
+      ? APP.profiles.filter(function(p) { return p.controllerType === APP.selectedControllerType || p.controllerType === 'any'; })
+      : APP.profiles;
+    items = srcProfs.map(function(p) {
+      var tb = p.controllerType === 'steam_deck' ? 'Steam Deck' : 'SC';
+      return { local:true, id:p.id, title:p.name, sub:p.description || (p.appExe ? 'Auto: '+p.appExe : 'Saved Layout'), badge:tb + ' • ' + (p.builtIn ? 'Built-in' : 'User'), raw:p };
     });
   } else {
     items = APP.steamConfigs.filter(function(c) { return c.sourceCategory === APP.browseTab; }).map(function(c) {
@@ -1242,12 +1381,12 @@ function renderBrowseList() {
   }
   if (q) items = items.filter(function(it) { return (it.title + ' ' + it.sub).toLowerCase().indexOf(q) >= 0; });
 
-  listEl.innerHTML = items.length ? items.map(function(it, i) {
+  listEl.innerHTML = filterHtml + (items.length ? items.map(function(it, i) {
     var active = APP.browseSelected && ((it.local && APP.browseSelected.id === it.id) || (!it.local && APP.browseSelected.filePath === it.filePath));
     return '<div class="browse-item '+(active?'active':'')+'" onclick="selectBrowseItem('+i+')">' +
       '<div><strong>'+esc(it.title)+'</strong><div style="font-size:11.5px;color:var(--muted);margin-top:2px">'+esc(it.sub)+'</div></div>' +
       '<span class="tag">'+esc(it.badge)+'</span></div>';
-  }).join('') : '<div style="color:var(--muted);padding:20px">No layouts match this filter. Try "Browse .vdf..." in the top bar.</div>';
+  }).join('') : '<div style="color:var(--muted);padding:20px">No layouts match this filter. Try "Browse .vdf..." in the top bar.</div>');
   window._browseFiltered = items;
 }
 
@@ -1259,10 +1398,12 @@ async function selectBrowseItem(idx) {
   var pv = document.getElementById('browsePreview');
   if (it.local) {
     var s = it.raw.actionSets[0];
+    var oppType = it.raw.controllerType === 'steam_deck' ? 'steam_controller' : 'steam_deck';
     pv.innerHTML = '<h3 style="margin:0">'+esc(it.title)+'</h3><div style="color:var(--muted);font-size:12px">'+esc(it.sub)+'</div>' +
-      '<div class="tag">'+it.raw.actionSets.length+' Action Set(s)</div>' +
+      '<div class="meta-row"><span class="tag">'+esc(typeLabel(it.raw.controllerType))+'</span><span class="tag">'+it.raw.actionSets.length+' Action Set(s)</span></div>' +
       '<div style="font-size:12px;line-height:1.7">L-Pad: '+prettyMode(s.leftPad.mode)+'<br>R-Pad: '+prettyMode(s.rightPad.mode)+'<br>Gyro: '+prettyMode(s.gyro.mode)+'</div>' +
-      '<button class="btn btn-primary" onclick="selectProfileById(\''+esc(it.id)+'\');showView(\'summary\')">Apply Layout</button>';
+      '<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn btn-primary" onclick="selectProfileById(\''+esc(it.id)+'\');showView(\'summary\')">Apply Layout</button>' +
+      '<button class="btn" onclick="dupProfileForType(\''+esc(it.id)+'\',\''+esc(it.title)+'\',\''+oppType+'\')">Duplicate for ' + esc(typeLabel(oppType)) + '</button></div>';
   } else {
     pv.innerHTML = '<div style="color:var(--muted)">Loading Steam VDF preview...</div>';
     try {
@@ -1298,7 +1439,10 @@ async function browseExternalVdf() {
 
 // ==================== LAYOUT ACTIONS & PROFILE CRUD ====================
 async function saveActiveProfile(silent) {
-  var saved = await postJson('/api/profiles/save', APP.activeProfile);
+  var payload = cloneObj(APP.activeProfile);
+  payload.controllerType = payload.controllerType || APP.selectedControllerType;
+  if (APP.selectedDeviceId) payload.deviceId = APP.selectedDeviceId;
+  var saved = await postJson('/api/profiles/save', payload);
   APP.activeProfile = cloneObj(saved);
   APP.dirty = false;
   var idx = APP.profiles.findIndex(function(p) { return p.id === saved.id; });
@@ -1311,14 +1455,73 @@ async function saveActiveProfile(silent) {
 
 function openLayoutActions() {
   var p = APP.activeProfile;
+  var oppType = (p.controllerType === 'steam_deck') ? 'steam_controller' : 'steam_deck';
+  var hasClip = !!localStorage.getItem('scx_copied_layout');
   var html = '<div class="os-list">' +
     '<div class="os-row clickable" onclick="dupLayout()"><div class="os-row-label">Duplicate Current Layout</div></div>' +
-    '<div class="os-row clickable" onclick="newLayout()"><div class="os-row-label">New Blank Xbox 360 Layout</div></div>' +
+    '<div class="os-row clickable" onclick="dupProfileForType(\''+esc(p.id)+'\',\''+esc(p.name)+'\',\''+oppType+'\')"><div class="os-row-label">Duplicate for ' + esc(typeLabel(oppType)) + '<span class="os-row-sub">Copies all action sets &amp; strips unsupported hardware slots</span></div></div>' +
+    '<div class="os-row clickable" onclick="copyLayoutToClipboard()"><div class="os-row-label">Copy Layout to Clipboard</div></div>' +
+    (hasClip ? '<div class="os-row clickable" onclick="pasteLayoutFromClipboard()"><div class="os-row-label">Paste Copied Layout into Current</div></div>' : '') +
+    '<div class="os-row clickable" onclick="newLayout()"><div class="os-row-label">New Blank Xbox 360 Layout (' + esc(typeLabel(APP.selectedControllerType)) + ')</div></div>' +
     '<div class="os-row clickable" onclick="renameLayout()"><div class="os-row-label">Rename Layout</div></div>' +
     '<div class="os-row"><div class="os-row-label">Auto-Switch App (.exe)</div><input class="search-input" style="width:170px" id="autoExeInput" value="'+esc(p.appExe||'')+'" placeholder="e.g. Helldivers2.exe"><button class="btn btn-sm" onclick="pickRunningApp()">Pick</button></div>' +
     (!p.builtIn ? '<div class="os-row clickable" onclick="deleteLayout()" style="color:#ff9c9c"><div class="os-row-label">Delete Layout</div></div>' : '') +
     '</div>';
   openDrawer('Layout Options — ' + p.name, html, '<button class="btn btn-green" onclick="applyAutoExe()">Save Auto-Switch</button><button class="btn" onclick="closeDrawer()">Close</button>');
+}
+
+async function dupProfileForType(srcId, srcName, targetType) {
+  var name = prompt('Name for ' + typeLabel(targetType) + ' copy:', srcName + ' (' + typeLabel(targetType) + ')');
+  if (!name) return;
+  var created = await postJson('/api/profiles/create', { mode:'duplicate_for_type', sourceId:srcId, targetControllerType:targetType, name:name });
+  closeDrawer();
+  await loadProfiles();
+  toast('Copied to ' + typeLabel(targetType) + ': ' + created.name, 'var(--green)');
+}
+
+function copyLayoutToClipboard() {
+  localStorage.setItem('scx_copied_layout', JSON.stringify(APP.activeProfile.actionSets));
+  closeDrawer();
+  toast('Copied layout action sets', 'var(--blue)');
+}
+
+async function pasteLayoutFromClipboard() {
+  var raw = localStorage.getItem('scx_copied_layout');
+  if (!raw) return;
+  if (!confirm('Replace all Action Sets in "' + APP.activeProfile.name + '" with copied layout?')) return;
+  var sets = JSON.parse(raw);
+  if (APP.selectedControllerType === 'steam_deck') {
+    sets.forEach(function(s) {
+      if (s.buttons) { delete s.buttons.LeftGripTouch; delete s.buttons.RightGripTouch; }
+    });
+  }
+  APP.activeProfile.actionSets = sets;
+  APP.setIdx = 0;
+  await saveActiveProfile();
+  closeDrawer();
+  renderCurrentView();
+}
+
+function copyActionSetToClip(idx) {
+  localStorage.setItem('scx_copied_action_set', JSON.stringify(APP.activeProfile.actionSets[idx]));
+  toast('Copied Action Set: ' + APP.activeProfile.actionSets[idx].name, 'var(--blue)');
+  renderEdit();
+}
+
+async function pasteActionSetFromClip() {
+  var raw = localStorage.getItem('scx_copied_action_set');
+  if (!raw) return;
+  var s = JSON.parse(raw);
+  var name = prompt('Name for pasted Action Set:', s.name + ' (Copy)');
+  if (!name) return;
+  s.name = name;
+  if (APP.selectedControllerType === 'steam_deck' && s.buttons) {
+    delete s.buttons.LeftGripTouch; delete s.buttons.RightGripTouch;
+  }
+  APP.activeProfile.actionSets.push(s);
+  markDirty();
+  await saveActiveProfile();
+  renderEdit();
 }
 
 async function applyAutoExe() {
@@ -1336,13 +1539,13 @@ async function pickRunningApp() {
 async function dupLayout() {
   var name = prompt('Name for duplicated layout:', APP.activeProfile.name + ' (Copy)');
   if (!name) return;
-  await postJson('/api/profiles/create', { mode:'duplicate', sourceId:APP.activeProfile.id, name:name });
+  await postJson('/api/profiles/create', { mode:'duplicate', sourceId:APP.activeProfile.id, controllerType:APP.activeProfile.controllerType || APP.selectedControllerType, deviceId:APP.selectedDeviceId, name:name });
   closeDrawer(); await loadProfiles(); toast('Created: ' + name, 'var(--blue)');
 }
 async function newLayout() {
   var name = prompt('Name for new layout:', 'Custom Layout');
   if (!name) return;
-  await postJson('/api/profiles/create', { mode:'new', name:name });
+  await postJson('/api/profiles/create', { mode:'new', controllerType:APP.selectedControllerType, deviceId:APP.selectedDeviceId, name:name });
   closeDrawer(); await loadProfiles(); toast('Created: ' + name, 'var(--blue)');
 }
 async function renameLayout() {

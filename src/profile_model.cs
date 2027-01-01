@@ -788,6 +788,32 @@ namespace SCXInputBridge
         }
     }
 
+    internal static class ControllerTypes
+    {
+        public const string TypeSteamController = "steam_controller";
+        public const string TypeSteamDeck = "steam_deck";
+        public const string TypeAny = "any";
+
+        public static string Normalize(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return TypeSteamController;
+            string t = s.Trim().ToLowerInvariant();
+            if (t == "steam_deck" || t == "deck" || t == "neptune" || t == "controller_neptune" || t == "steamdeck")
+                return TypeSteamDeck;
+            if (t == "any" || t == "all")
+                return TypeAny;
+            return TypeSteamController;
+        }
+
+        public static string Label(string s)
+        {
+            string n = Normalize(s);
+            if (n == TypeSteamDeck) return "Steam Deck";
+            if (n == TypeAny) return "Any Controller";
+            return "Steam Controller";
+        }
+    }
+
     internal sealed class ControllerProfile
     {
         public string Id;
@@ -795,6 +821,7 @@ namespace SCXInputBridge
         public string Description;
         public string AppExe;
         public string ImportedSource;
+        public string ControllerType;
         public bool BuiltIn;
         public List<ActionSetConfig> ActionSets;
 
@@ -805,6 +832,7 @@ namespace SCXInputBridge
             Description = "";
             AppExe = "";
             ImportedSource = "";
+            ControllerType = ControllerTypes.TypeSteamController;
             ActionSets = new List<ActionSetConfig>();
         }
 
@@ -826,10 +854,27 @@ namespace SCXInputBridge
             c.Description = Description;
             c.AppExe = AppExe;
             c.ImportedSource = ImportedSource;
+            c.ControllerType = ControllerTypes.Normalize(ControllerType);
             c.BuiltIn = false;
             for (int i = 0; i < ActionSets.Count; i++)
                 c.ActionSets.Add(ActionSets[i].Clone());
             if (c.ActionSets.Count == 0) c.ActionSets.Add(new ActionSetConfig("Default"));
+            return c;
+        }
+
+        public ControllerProfile CloneForType(string newId, string newName, string targetType)
+        {
+            string norm = ControllerTypes.Normalize(targetType);
+            ControllerProfile c = Clone(newId, newName);
+            c.ControllerType = norm;
+            if (norm == ControllerTypes.TypeSteamDeck)
+            {
+                for (int i = 0; i < c.ActionSets.Count; i++)
+                {
+                    c.ActionSets[i].Buttons.Remove(ControlSlot.LeftGripTouch);
+                    c.ActionSets[i].Buttons.Remove(ControlSlot.RightGripTouch);
+                }
+            }
             return c;
         }
 
@@ -978,6 +1023,38 @@ namespace SCXInputBridge
             p.ActionSets.Add(s);
             return p;
         }
+
+        public static ControllerProfile CreateDeckDefaultXbox()
+        {
+            ControllerProfile p = CreateDefaultXbox().CloneForType("builtin_deck_default", "Default Xbox 360 (Steam Deck)", ControllerTypes.TypeSteamDeck);
+            p.Description = "Clean Xbox 360 layout for Steam Deck. Back grips, trackpads, and gyro unbound.";
+            p.BuiltIn = true;
+            return p;
+        }
+
+        public static ControllerProfile CreateDeckFpsGyro()
+        {
+            ControllerProfile p = CreateFpsGyro().CloneForType("builtin_deck_fps_gyro", "FPS (Paddles + Gyro Mouse — Deck)", ControllerTypes.TypeSteamDeck);
+            p.Description = "Xbox 360 base for Steam Deck with L4/R4/L5/R5 paddles, Right Pad trackball mouse, and Gyro aim.";
+            p.BuiltIn = true;
+            return p;
+        }
+
+        public static ControllerProfile CreateDeckDesktop()
+        {
+            ControllerProfile p = CreateDesktop().CloneForType("builtin_deck_desktop", "Desktop (Steam Deck Default)", ControllerTypes.TypeSteamDeck);
+            p.Description = "Valve Steam Deck desktop layout with trackball right pad, circular scroll left pad, and keyboard/mouse shortcuts.";
+            p.BuiltIn = true;
+            return p;
+        }
+
+        public static ControllerProfile CreateDeckUdpGremlin()
+        {
+            ControllerProfile p = CreateUdpGremlin().CloneForType("builtin_deck_udp_gremlin", "UDP / Plugin Passthrough (Steam Deck)", ControllerTypes.TypeSteamDeck);
+            p.Description = "Standard Xbox 360 output active on Steam Deck; paddles, trackpads, gyro, STEAM, and QAM reserved for UDP plugins.";
+            p.BuiltIn = true;
+            return p;
+        }
     }
 
     internal static class ProfileCodec
@@ -991,6 +1068,7 @@ namespace SCXInputBridge
             root.Add("description", p.Description ?? "");
             root.Add("app_exe", p.AppExe ?? "");
             root.Add("imported_source", p.ImportedSource ?? "");
+            root.Add("controller_type", ControllerTypes.Normalize(p.ControllerType));
             VdfNode sets = VdfNode.MakeBlock("action_sets");
             for (int i = 0; i < p.ActionSets.Count; i++)
                 sets.Children.Add(ActionSetToVdf(p.ActionSets[i]));
@@ -1148,6 +1226,7 @@ namespace SCXInputBridge
             p.Description = pNode.GetString("description", "");
             p.AppExe = pNode.GetString("app_exe", "");
             p.ImportedSource = pNode.GetString("imported_source", "");
+            p.ControllerType = ControllerTypes.Normalize(pNode.GetString("controller_type", ControllerTypes.TypeSteamController));
             p.BuiltIn = false;
 
             VdfNode sets = pNode.Get("action_sets");
@@ -1323,11 +1402,15 @@ namespace SCXInputBridge
         public string ProfilesDir { get { return _dir; } }
         public string SteamDesktopPath { get; private set; }
         public DateTime SteamDesktopWriteUtc { get; private set; }
+        public string SteamDeckDesktopPath { get; private set; }
+        public DateTime SteamDeckDesktopWriteUtc { get; private set; }
 
         public ProfileStore()
         {
             SteamDesktopPath = "";
             SteamDesktopWriteUtc = DateTime.MinValue;
+            SteamDeckDesktopPath = "";
+            SteamDeckDesktopWriteUtc = DateTime.MinValue;
             _dir = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
                 "SteamControllerXInput",
@@ -1336,49 +1419,83 @@ namespace SCXInputBridge
             Reload();
         }
 
-        private ControllerProfile LoadSteamDesktopProfile()
+        private ControllerProfile LoadSteamDesktopProfile(string controllerType)
         {
+            string normType = ControllerTypes.Normalize(controllerType);
+            bool isDeck = normType == ControllerTypes.TypeSteamDeck;
+            string id = isDeck ? "builtin_deck_desktop" : "builtin_steam_desktop";
+            string name = isDeck ? "Steam Desktop (Steam Deck)" : "Steam Desktop Configuration";
             try
             {
-                string path = SteamDiscovery.FindSteamDesktopConfigPath();
+                string path = SteamDiscovery.FindSteamDesktopConfigPath(normType);
                 if (!string.IsNullOrEmpty(path) && File.Exists(path))
                 {
                     SteamImportResult res = SteamVdfImporter.ImportFile(path);
                     ControllerProfile p = res.Profile;
-                    p.Id = "builtin_steam_desktop";
-                    p.Name = "Steam Desktop Configuration";
+                    p.Id = id;
+                    p.Name = name;
+                    p.ControllerType = normType;
+                    if (isDeck)
+                    {
+                        for (int i = 0; i < p.ActionSets.Count; i++)
+                        {
+                            p.ActionSets[i].Buttons.Remove(ControlSlot.LeftGripTouch);
+                            p.ActionSets[i].Buttons.Remove(ControlSlot.RightGripTouch);
+                        }
+                    }
                     p.Description = "Synced live from Steam (" + Path.GetFileName(path) + ") — Desktop & Gamepad Action Sets.";
                     p.ImportedSource = path;
                     p.BuiltIn = true;
-                    SteamDesktopPath = path;
-                    SteamDesktopWriteUtc = File.GetLastWriteTimeUtc(path);
+                    if (isDeck)
+                    {
+                        SteamDeckDesktopPath = path;
+                        SteamDeckDesktopWriteUtc = File.GetLastWriteTimeUtc(path);
+                    }
+                    else
+                    {
+                        SteamDesktopPath = path;
+                        SteamDesktopWriteUtc = File.GetLastWriteTimeUtc(path);
+                    }
                     return p;
                 }
             }
             catch { }
-            ControllerProfile fb = ProfilePresets.CreateDesktop();
-            fb.Id = "builtin_steam_desktop";
-            fb.Name = "Steam Desktop Configuration";
-            SteamDesktopPath = "";
-            SteamDesktopWriteUtc = DateTime.MinValue;
+            ControllerProfile fb = isDeck ? ProfilePresets.CreateDeckDesktop() : ProfilePresets.CreateDesktop();
+            fb.Id = id;
+            fb.Name = name;
+            fb.ControllerType = normType;
+            if (isDeck) { SteamDeckDesktopPath = ""; SteamDeckDesktopWriteUtc = DateTime.MinValue; }
+            else { SteamDesktopPath = ""; SteamDesktopWriteUtc = DateTime.MinValue; }
             return fb;
         }
 
         public bool ReloadSteamDesktopIfChanged(bool force)
         {
+            bool changed = false;
+            changed |= ReloadSingleDesktop(ControllerTypes.TypeSteamController, force);
+            changed |= ReloadSingleDesktop(ControllerTypes.TypeSteamDeck, force);
+            return changed;
+        }
+
+        private bool ReloadSingleDesktop(string controllerType, bool force)
+        {
+            bool isDeck = controllerType == ControllerTypes.TypeSteamDeck;
+            string id = isDeck ? "builtin_deck_desktop" : "builtin_steam_desktop";
+            string prevPath = isDeck ? SteamDeckDesktopPath : SteamDesktopPath;
+            DateTime prevWt = isDeck ? SteamDeckDesktopWriteUtc : SteamDesktopWriteUtc;
             try
             {
-                string path = SteamDiscovery.FindSteamDesktopConfigPath();
+                string path = SteamDiscovery.FindSteamDesktopConfigPath(controllerType);
                 if (string.IsNullOrEmpty(path) || !File.Exists(path)) return false;
                 DateTime wt = File.GetLastWriteTimeUtc(path);
-                if (!force && string.Equals(path, SteamDesktopPath, StringComparison.OrdinalIgnoreCase) && wt == SteamDesktopWriteUtc)
+                if (!force && string.Equals(path, prevPath, StringComparison.OrdinalIgnoreCase) && wt == prevWt)
                     return false;
-                ControllerProfile updated = LoadSteamDesktopProfile();
+                ControllerProfile updated = LoadSteamDesktopProfile(controllerType);
                 lock (_lock)
                 {
                     for (int i = 0; i < _profiles.Count; i++)
                     {
-                        if (string.Equals(_profiles[i].Id, "builtin_steam_desktop", StringComparison.OrdinalIgnoreCase))
+                        if (string.Equals(_profiles[i].Id, id, StringComparison.OrdinalIgnoreCase))
                         {
                             _profiles[i] = updated;
                             return true;
@@ -1393,7 +1510,8 @@ namespace SCXInputBridge
 
         public void Reload()
         {
-            ControllerProfile steamDesk = LoadSteamDesktopProfile();
+            ControllerProfile steamDesk = LoadSteamDesktopProfile(ControllerTypes.TypeSteamController);
+            ControllerProfile deckDesk = LoadSteamDesktopProfile(ControllerTypes.TypeSteamDeck);
             lock (_lock)
             {
                 _profiles.Clear();
@@ -1401,6 +1519,10 @@ namespace SCXInputBridge
                 _profiles.Add(ProfilePresets.CreateDefaultXbox());
                 _profiles.Add(ProfilePresets.CreateFpsGyro());
                 _profiles.Add(ProfilePresets.CreateUdpGremlin());
+                _profiles.Add(deckDesk);
+                _profiles.Add(ProfilePresets.CreateDeckDefaultXbox());
+                _profiles.Add(ProfilePresets.CreateDeckFpsGyro());
+                _profiles.Add(ProfilePresets.CreateDeckUdpGremlin());
 
                 try
                 {
@@ -1435,6 +1557,22 @@ namespace SCXInputBridge
             lock (_lock) { return _profiles.ToArray(); }
         }
 
+        public ControllerProfile[] ListForType(string controllerType)
+        {
+            string norm = ControllerTypes.Normalize(controllerType);
+            lock (_lock)
+            {
+                List<ControllerProfile> res = new List<ControllerProfile>();
+                for (int i = 0; i < _profiles.Count; i++)
+                {
+                    string pt = ControllerTypes.Normalize(_profiles[i].ControllerType);
+                    if (pt == norm || pt == ControllerTypes.TypeAny)
+                        res.Add(_profiles[i]);
+                }
+                return res.ToArray();
+            }
+        }
+
         public ControllerProfile GetById(string id)
         {
             lock (_lock)
@@ -1451,28 +1589,51 @@ namespace SCXInputBridge
 
         public ControllerProfile GetDesktopProfile()
         {
-            return GetById("builtin_steam_desktop");
+            return GetDesktopProfile(ControllerTypes.TypeSteamController);
+        }
+
+        public ControllerProfile GetDesktopProfile(string controllerType)
+        {
+            string norm = ControllerTypes.Normalize(controllerType);
+            return GetById(norm == ControllerTypes.TypeSteamDeck ? "builtin_deck_desktop" : "builtin_steam_desktop");
+        }
+
+        public ControllerProfile GetDefaultProfileForType(string controllerType)
+        {
+            return GetDesktopProfile(controllerType);
         }
 
         public ControllerProfile FindByAppExe(string exeName)
         {
+            return FindByAppExe(exeName, ControllerTypes.TypeSteamController);
+        }
+
+        public ControllerProfile FindByAppExe(string exeName, string controllerType)
+        {
             if (string.IsNullOrEmpty(exeName)) return null;
+            string norm = ControllerTypes.Normalize(controllerType);
             lock (_lock)
             {
+                ControllerProfile anyMatch = null;
                 for (int i = 0; i < _profiles.Count; i++)
                 {
                     ControllerProfile p = _profiles[i];
                     if (string.IsNullOrEmpty(p.AppExe)) continue;
+                    string pt = ControllerTypes.Normalize(p.ControllerType);
+                    if (pt != norm && pt != ControllerTypes.TypeAny) continue;
                     string[] parts = p.AppExe.Split(new char[] { ';', ',' }, StringSplitOptions.RemoveEmptyEntries);
                     for (int j = 0; j < parts.Length; j++)
                     {
                         string pat = Path.GetFileName(parts[j].Trim());
                         if (string.Equals(pat, exeName, StringComparison.OrdinalIgnoreCase))
-                            return p;
+                        {
+                            if (pt == norm) return p;
+                            if (anyMatch == null) anyMatch = p;
+                        }
                     }
                 }
+                return anyMatch;
             }
-            return null;
         }
 
         public string MakeSafeId(string baseName)

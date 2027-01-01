@@ -51,6 +51,7 @@ def _log(msg):
 # ---------------------------------------------------------------------------
 DRIVER_HOST = "127.0.0.1"
 DRIVER_PORT = 41955
+DECK_DRIVER_PORT = 41958
 DRIVER_SUB_REFRESH_SEC = 0.15
 
 MAGIC_PING = 0x53435830    # "SCX0"
@@ -608,8 +609,92 @@ class _TritonUDPClient(object):
 
 
 # ---------------------------------------------------------------------------
-# Shared In-Process Bus (__sc_triton_bus__, load-order independent)
+# Shared In-Process Bus (__sc_triton_bus__ & __sc_deck_bus__, load-order independent)
 # ---------------------------------------------------------------------------
+def _get_or_create_bus(module_key):
+    bus = sys.modules.get(module_key)
+    if bus is None:
+        bus = {
+            "lock": threading.Lock(),
+            "subscribers": [],       # list of (token, on_packet, on_idle, on_disconnect)
+            "next_token": 1,
+            "haptic_queue": [],      # list of (fire_t, side, cmd, gain_db)
+            "app_focused": False,
+            "app_mode": 5,
+            "state": {
+                "driver_connected": False,
+                "hid_connected": False,
+                "steam_yielded": False,
+                "battery_pct": 255,
+                "last_pkt": None,
+            },
+            "config_fn": _read_config,
+            "TrackballMouse": TrackballMouse,
+            "PlayerSpaceGyro": PlayerSpaceGyro,
+            "apply_radial_deadzone": apply_radial_deadzone,
+            "stick_curve": stick_curve,
+            "clamp": clamp,
+            "constants": dict(BTN_BY_NAME),
+        }
+        bus["constants"].update({
+            "HAPTIC_SIDE_LEFT": HAPTIC_SIDE_LEFT,
+            "HAPTIC_SIDE_RIGHT": HAPTIC_SIDE_RIGHT,
+            "HAPTIC_SIDE_BOTH": HAPTIC_SIDE_BOTH,
+            "HAPTIC_CMD_TICK": HAPTIC_CMD_TICK,
+            "HAPTIC_CMD_CLICK": HAPTIC_CMD_CLICK,
+            "GRIP_TOUCH_MASK": GRIP_TOUCH_MASK,
+            "STICK_TOUCH_MASK": STICK_TOUCH_MASK,
+            "PHYSICAL_BTN_MASK": PHYSICAL_BTN_MASK,
+        })
+
+        def _subscribe(on_packet=None, on_idle=None, on_disconnect=None):
+            with bus["lock"]:
+                tok = bus["next_token"]
+                bus["next_token"] = tok + 1
+                bus["subscribers"].append((tok, on_packet, on_idle, on_disconnect))
+                return tok
+
+        def _unsubscribe(token):
+            with bus["lock"]:
+                bus["subscribers"] = [s for s in bus["subscribers"] if s[0] != token]
+
+        def _button(name):
+            mask = BTN_BY_NAME.get(str(name).upper())
+            if mask is None:
+                raise ValueError("Unknown Triton button name: %r" % (name,))
+            def _decorator(fn):
+                def _on_pkt(pkt, btns, pressed, released, now, cfg):
+                    if pressed & mask:
+                        fn(True, pkt)
+                    elif released & mask:
+                        fn(False, pkt)
+                _subscribe(on_packet=_on_pkt)
+                return fn
+            return _decorator
+
+        def _send_haptic(side=HAPTIC_SIDE_BOTH, cmd=HAPTIC_CMD_CLICK, gain_db=0, delay_sec=0.0):
+            fire_t = time.monotonic() + max(0.0, float(delay_sec))
+            with bus["lock"]:
+                bus["haptic_queue"].append((fire_t, int(side), int(cmd), int(gain_db)))
+
+        def _set_app_state(focused, mode_id=5):
+            with bus["lock"]:
+                bus["app_focused"] = bool(focused)
+                bus["app_mode"] = int(mode_id)
+
+        bus["subscribe"] = _subscribe
+        bus["unsubscribe"] = _unsubscribe
+        bus["button"] = _button
+        bus["send_haptic"] = _send_haptic
+        bus["set_app_state"] = _set_app_state
+        sys.modules[module_key] = bus
+    return bus
+
+
+def get_deck_bus():
+    return _get_or_create_bus("__sc_deck_bus__")
+
+
 def get_triton_bus():
     bus = sys.modules.get("__sc_triton_bus__")
     if bus is None:
@@ -759,10 +844,13 @@ def _dispatch_disconnect(bus, reason):
 # Background Interpreter Runner
 # ---------------------------------------------------------------------------
 class _TritonInterpreterRunner(object):
-    def __init__(self):
+    def __init__(self, bus_fn=get_triton_bus, port=DRIVER_PORT, thread_name="TritonUDPInterpreter"):
         self._stop_event = threading.Event()
         self._thread = None
         self._prev_btns = 0
+        self._bus_fn = bus_fn
+        self._port = port
+        self._thread_name = thread_name
 
     def is_alive(self):
         return bool(self._thread is not None and self._thread.is_alive())
@@ -771,7 +859,7 @@ class _TritonInterpreterRunner(object):
         if self._thread is None or not self._thread.is_alive():
             self._stop_event.clear()
             self._thread = threading.Thread(
-                target=self._run, name="TritonUDPInterpreter", daemon=True
+                target=self._run, name=self._thread_name, daemon=True
             )
             self._thread.start()
 
@@ -796,11 +884,11 @@ class _TritonInterpreterRunner(object):
             client.send_haptic(side, cmd, gain_db)
 
     def _run(self):
-        _log("Generic Triton UDP interpreter starting...")
+        _log("Generic UDP interpreter starting on %s:%d..." % (DRIVER_HOST, self._port))
         if self._stop_event.wait(0.25):
             return
-        bus = get_triton_bus()
-        client = _TritonUDPClient()
+        bus = self._bus_fn()
+        client = _TritonUDPClient(host=DRIVER_HOST, port=self._port)
         connected = False
         hid_ok = False
         steam_y = False
@@ -949,16 +1037,22 @@ def _is_gremlin_activating():
 
 
 if IS_ACTIVATING if "IS_ACTIVATING" in globals() else _is_gremlin_activating():
-    _prev = sys.modules.get("__sc_triton_interp__")
-    if _prev is not None:
-        try:
-            _prev.stop(join_timeout=1.0)
-        except Exception:
-            pass
+    for _mod_key in ("__sc_triton_interp__", "__sc_deck_interp__"):
+        _prev = sys.modules.get(_mod_key)
+        if _prev is not None:
+            try:
+                _prev.stop(join_timeout=1.0)
+            except Exception:
+                pass
     _BUS = get_triton_bus()
-    _RUNNER = _TritonInterpreterRunner()
+    _DECK_BUS = get_deck_bus()
+    _BUS["deck"] = _DECK_BUS
+    _RUNNER = _TritonInterpreterRunner(bus_fn=get_triton_bus, port=DRIVER_PORT, thread_name="TritonUDPInterpreter")
+    _DECK_RUNNER = _TritonInterpreterRunner(bus_fn=get_deck_bus, port=DECK_DRIVER_PORT, thread_name="DeckUDPInterpreter")
     sys.modules["__sc_triton_interp__"] = _RUNNER
+    sys.modules["__sc_deck_interp__"] = _DECK_RUNNER
     _RUNNER.start()
+    _DECK_RUNNER.start()
 
 
 def _selftest():

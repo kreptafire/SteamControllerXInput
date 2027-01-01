@@ -8,6 +8,7 @@ using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -410,6 +411,8 @@ namespace SCXInputBridge
     internal static class Protocol
     {
         public const int Port = 41955;
+        public const int DeckStreamPort = 41957;
+        public const int DeckGremlinPort = 41958;
 
         public const uint MagicPing = 0x53435830;   // "SCX0"
         public const uint MagicLegacy = 0x53435831; // "SCX1" (also ping reply magic)
@@ -418,16 +421,23 @@ namespace SCXInputBridge
         public const uint MagicUnsub = 0x53435834;  // "SCX4"
         public const uint MagicPush = 0x52435331;   // "SCR1"
 
+        public const uint MagicDeckDiscover = 0x53434430;      // "SCD0"
+        public const uint MagicDeckDiscoverReply = 0x53434431; // "SCD1"
+        public const uint MagicDeckFrame = 0x53434432;         // "SCD2"
+        public const uint MagicDeckBye = 0x53434434;           // "SCD4"
+
         public const byte FlagHidConnected = 0x01;
         public const byte FlagSteamYielded = 0x02;
         public const byte FlagVigemPlugged = 0x08;
         public const byte FlagHasStateData = 0x10;
+        public const byte FlagExternalXInputActive = 0x20;
 
         public const ushort SubFlagAppFocused = 0x0001;
 
         public const byte GremlinModeDesktop = 5;
 
         public const ushort ValveVid = 0x28DE;
+        public const ushort PidNeptuneDeck = 0x1205;
         public const ushort PidWired = 0x1302;
         public const ushort PidBle = 0x1303;
         public const ushort PidProteus = 0x1304;
@@ -508,13 +518,52 @@ namespace SCXInputBridge
             return pid == PidWired || pid == PidBle || pid == PidProteus || pid == PidNereid;
         }
 
+        public static bool IsNeptunePid(ushort pid)
+        {
+            return pid == PidNeptuneDeck;
+        }
+
+        public static bool IsSupportedValvePid(ushort pid)
+        {
+            return IsTritonPid(pid) || IsNeptunePid(pid);
+        }
+
         public static string PidLabel(ushort pid)
         {
+            if (pid == PidNeptuneDeck) return "Steam Deck";
             if (pid == PidWired) return "Wired USB";
             if (pid == PidBle) return "Bluetooth LE";
             if (pid == PidProteus) return "Wireless (Proteus)";
             if (pid == PidNereid) return "Wireless (Nereid)";
             return string.Format("0x{0:X4}", pid);
+        }
+
+        public static uint Fnv1a32(byte[] data)
+        {
+            uint h = 0x811C9DC5u;
+            if (data != null)
+            {
+                for (int i = 0; i < data.Length; i++)
+                {
+                    h ^= data[i];
+                    h = unchecked(h * 0x01000193u);
+                }
+            }
+            return h == 0 ? 1u : h;
+        }
+
+        public static ushort PinHash16(string pin)
+        {
+            if (string.IsNullOrEmpty(pin)) return 0;
+            byte[] bytes = System.Text.Encoding.UTF8.GetBytes(pin);
+            uint h = 0x811C9DC5u;
+            for (int i = 0; i < bytes.Length; i++)
+            {
+                h ^= bytes[i];
+                h = unchecked(h * 0x01000193u);
+            }
+            ushort folded = (ushort)((h >> 16) ^ (h & 0xFFFFu));
+            return folded == 0 ? (ushort)1 : folded;
         }
 
         public static string GremlinModeLabel(byte mode)
@@ -687,7 +736,7 @@ namespace SCXInputBridge
                             Native.HIDD_ATTRIBUTES attr = new Native.HIDD_ATTRIBUTES();
                             attr.Size = (uint)Marshal.SizeOf(typeof(Native.HIDD_ATTRIBUTES));
                             if (!Native.HidD_GetAttributes(h, ref attr)) continue;
-                            if (attr.VendorID != Protocol.ValveVid || !Protocol.IsTritonPid(attr.ProductID)) continue;
+                            if (attr.VendorID != Protocol.ValveVid || !Protocol.IsSupportedValvePid(attr.ProductID)) continue;
 
                             IntPtr ppd;
                             if (!Native.HidD_GetPreparsedData(h, out ppd)) continue;
@@ -952,33 +1001,57 @@ namespace SCXInputBridge
 
     internal sealed class ViGEmX360 : IDisposable
     {
+        public const ushort VidMicrosoft = 0x045E;
+        public const ushort PidSteamController = 0x028E;
+        public const ushort PidSteamDeck = 0x02A1;
         public const string FriendlyControllerName = "Steam Controller (Xinput)";
+        public const string FriendlyDeckName = "Steam Deck (Xinput)";
 
+        private readonly ushort _vid;
+        private readonly ushort _pid;
+        private readonly string _friendlyName;
         private readonly object _ioLock = new object();
         private IntPtr _handle = Native.INVALID_HANDLE_VALUE;
         private uint _serial = 0;
         private readonly byte[] _reportBuf = new byte[20];
 
+        public ushort VendorId { get { return _vid; } }
+        public ushort ProductId { get { return _pid; } }
+        public string FriendlyName { get { return _friendlyName; } }
         public uint Serial { get { lock (_ioLock) return _serial; } }
         public bool IsPluggedIn { get { lock (_ioLock) return _handle != Native.INVALID_HANDLE_VALUE && _handle != IntPtr.Zero && _serial != 0; } }
+
+        public ViGEmX360() : this(VidMicrosoft, PidSteamController, FriendlyControllerName) { }
+
+        public ViGEmX360(ushort vid, ushort pid, string friendlyName)
+        {
+            _vid = vid;
+            _pid = pid;
+            _friendlyName = friendlyName ?? FriendlyControllerName;
+        }
 
         public static bool IsBusPresent()
         {
             return !string.IsNullOrEmpty(FindBusPath());
         }
 
-        public static void EnsureControllerLabel()
+        private static void WriteOemName(string subKeyPath, string oemName)
         {
             try
             {
-                const string keyPath = @"System\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM\VID_045E&PID_028E";
-                using (RegistryKey key = Registry.CurrentUser.CreateSubKey(keyPath))
+                using (RegistryKey key = Registry.CurrentUser.CreateSubKey(subKeyPath))
                 {
                     if (key != null)
-                        key.SetValue("OEMName", FriendlyControllerName, RegistryValueKind.String);
+                        key.SetValue("OEMName", oemName, RegistryValueKind.String);
                 }
             }
             catch { }
+        }
+
+        public static void EnsureControllerLabel()
+        {
+            WriteOemName(@"System\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM\VID_045E&PID_028E", FriendlyControllerName);
+            WriteOemName(@"System\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM\VID_045E&PID_02A1", FriendlyDeckName);
         }
 
         private static string FindBusPath()
@@ -1066,8 +1139,8 @@ namespace SCXInputBridge
                     Buffer.BlockCopy(BitConverter.GetBytes((uint)16), 0, plugin, 0, 4);
                     Buffer.BlockCopy(BitConverter.GetBytes(slot), 0, plugin, 4, 4);
                     Buffer.BlockCopy(BitConverter.GetBytes((uint)0), 0, plugin, 8, 4);
-                    Buffer.BlockCopy(BitConverter.GetBytes((ushort)0x045E), 0, plugin, 12, 2);
-                    Buffer.BlockCopy(BitConverter.GetBytes((ushort)0x028E), 0, plugin, 14, 2);
+                    Buffer.BlockCopy(BitConverter.GetBytes(_vid), 0, plugin, 12, 2);
+                    Buffer.BlockCopy(BitConverter.GetBytes(_pid), 0, plugin, 14, 2);
                     if (IoctlUnlocked(Native.IOCTL_VIGEM_PLUGIN_TARGET, plugin))
                     {
                         _serial = slot;
@@ -1258,7 +1331,12 @@ namespace SCXInputBridge
         public int DesktopSwitchHoldMs { get; private set; }
         public bool ShowModeToasts { get; private set; }
         public string ActiveProfileId { get; private set; }
+        public string DeckActiveProfileId { get; private set; }
         public bool AutoSwitchProfiles { get; private set; }
+        public bool RemoteDeckEnabled { get; private set; }
+        public string RemoteDeckPin { get; private set; }
+        public RemoteViGEmMode RemoteDeckViGEmMode { get; private set; }
+        private readonly Dictionary<string, string> _deviceProfiles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         public SettingsStore(string _ignoredExeDir)
         {
@@ -1277,7 +1355,11 @@ namespace SCXInputBridge
             DesktopSwitchHoldMs = 850;
             ShowModeToasts = true;
             ActiveProfileId = "builtin_steam_desktop";
+            DeckActiveProfileId = "builtin_deck_desktop";
             AutoSwitchProfiles = true;
+            RemoteDeckEnabled = true;
+            RemoteDeckPin = "";
+            RemoteDeckViGEmMode = RemoteViGEmMode.Auto;
             Load();
         }
 
@@ -1333,8 +1415,25 @@ namespace SCXInputBridge
                             ShowModeToasts = ParseBool(val);
                         else if (key.Equals("ActiveProfileId", StringComparison.OrdinalIgnoreCase))
                             ActiveProfileId = val;
+                        else if (key.Equals("DeckActiveProfileId", StringComparison.OrdinalIgnoreCase))
+                            DeckActiveProfileId = string.IsNullOrEmpty(val) ? "builtin_deck_desktop" : val;
                         else if (key.Equals("AutoSwitchProfiles", StringComparison.OrdinalIgnoreCase))
                             AutoSwitchProfiles = ParseBool(val);
+                        else if (key.Equals("RemoteDeckEnabled", StringComparison.OrdinalIgnoreCase))
+                            RemoteDeckEnabled = ParseBool(val);
+                        else if (key.Equals("RemoteDeckPin", StringComparison.OrdinalIgnoreCase))
+                            RemoteDeckPin = val;
+                        else if (key.Equals("RemoteDeckViGEmMode", StringComparison.OrdinalIgnoreCase))
+                        {
+                            RemoteViGEmMode vm;
+                            if (Enum.TryParse(val, true, out vm)) RemoteDeckViGEmMode = vm;
+                        }
+                        else if (key.StartsWith("DeviceProfile.", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string devId = key.Substring("DeviceProfile.".Length).Trim();
+                            if (!string.IsNullOrEmpty(devId) && !string.IsNullOrEmpty(val))
+                                _deviceProfiles[devId] = val;
+                        }
                     }
                 }
                 catch { }
@@ -1352,7 +1451,7 @@ namespace SCXInputBridge
             {
                 try
                 {
-                    string[] lines = new string[]
+                    List<string> lines = new List<string>
                     {
                         "YieldToSteam=" + (YieldToSteam ? "1" : "0"),
                         "TrackballEnabled=" + (TrackballEnabled ? "1" : "0"),
@@ -1363,10 +1462,19 @@ namespace SCXInputBridge
                         "DesktopSwitch=" + DesktopSwitch.ToString(),
                         "DesktopSwitchHoldMs=" + DesktopSwitchHoldMs.ToString(CultureInfo.InvariantCulture),
                         "ShowModeToasts=" + (ShowModeToasts ? "1" : "0"),
-                        "ActiveProfileId=" + (ActiveProfileId ?? "builtin_default"),
-                        "AutoSwitchProfiles=" + (AutoSwitchProfiles ? "1" : "0")
+                        "ActiveProfileId=" + (ActiveProfileId ?? "builtin_steam_desktop"),
+                        "DeckActiveProfileId=" + (DeckActiveProfileId ?? "builtin_deck_desktop"),
+                        "AutoSwitchProfiles=" + (AutoSwitchProfiles ? "1" : "0"),
+                        "RemoteDeckEnabled=" + (RemoteDeckEnabled ? "1" : "0"),
+                        "RemoteDeckPin=" + (RemoteDeckPin ?? ""),
+                        "RemoteDeckViGEmMode=" + RemoteDeckViGEmMode.ToString()
                     };
-                    File.WriteAllLines(_path, lines);
+                    foreach (KeyValuePair<string, string> kv in _deviceProfiles)
+                    {
+                        if (!string.IsNullOrEmpty(kv.Key) && !string.IsNullOrEmpty(kv.Value))
+                            lines.Add("DeviceProfile." + kv.Key + "=" + kv.Value);
+                    }
+                    File.WriteAllLines(_path, lines.ToArray());
                 }
                 catch { }
             }
@@ -1383,7 +1491,42 @@ namespace SCXInputBridge
         public void SetDesktopSwitchHoldMs(int ms) { lock (_lock) { DesktopSwitchHoldMs = Math.Max(300, Math.Min(2500, ms)); } Save(); }
         public void SetShowModeToasts(bool v) { lock (_lock) { ShowModeToasts = v; } Save(); }
         public void SetActiveProfileId(string id) { lock (_lock) { ActiveProfileId = string.IsNullOrEmpty(id) ? "builtin_steam_desktop" : id; } Save(); }
+        public void SetDeckActiveProfileId(string id) { lock (_lock) { DeckActiveProfileId = string.IsNullOrEmpty(id) ? "builtin_deck_desktop" : id; } Save(); }
         public void SetAutoSwitchProfiles(bool v) { lock (_lock) { AutoSwitchProfiles = v; } Save(); }
+        public void SetRemoteDeckEnabled(bool v) { lock (_lock) { RemoteDeckEnabled = v; } Save(); }
+        public void SetRemoteDeckPin(string pin) { lock (_lock) { RemoteDeckPin = pin ?? ""; } Save(); }
+        public void SetRemoteDeckViGEmMode(RemoteViGEmMode v) { lock (_lock) { RemoteDeckViGEmMode = v; } Save(); }
+
+        public string GetProfileForDevice(string deviceId, string controllerType)
+        {
+            string norm = ControllerTypes.Normalize(controllerType);
+            lock (_lock)
+            {
+                string specific;
+                if (!string.IsNullOrEmpty(deviceId) && _deviceProfiles.TryGetValue(deviceId, out specific) && !string.IsNullOrEmpty(specific))
+                    return specific;
+                return norm == ControllerTypes.TypeSteamDeck
+                    ? (string.IsNullOrEmpty(DeckActiveProfileId) ? "builtin_deck_desktop" : DeckActiveProfileId)
+                    : (string.IsNullOrEmpty(ActiveProfileId) ? "builtin_steam_desktop" : ActiveProfileId);
+            }
+        }
+
+        public void SetProfileForDevice(string deviceId, string controllerType, string profileId)
+        {
+            string norm = ControllerTypes.Normalize(controllerType);
+            string fallback = norm == ControllerTypes.TypeSteamDeck ? "builtin_deck_desktop" : "builtin_steam_desktop";
+            string eff = string.IsNullOrEmpty(profileId) ? fallback : profileId;
+            lock (_lock)
+            {
+                if (!string.IsNullOrEmpty(deviceId))
+                    _deviceProfiles[deviceId] = eff;
+                if (norm == ControllerTypes.TypeSteamDeck)
+                    DeckActiveProfileId = eff;
+                else
+                    ActiveProfileId = eff;
+            }
+            Save();
+        }
     }
 
     internal struct HapticEvent
@@ -1861,6 +2004,19 @@ namespace SCXInputBridge
         public double LatAvgUs;
         public double LatP95Us;
         public double LatMaxUs;
+
+        public int ConnectedDeviceCount;
+        public bool DeckConnected;
+        public string DeckDisplayName;
+        public string DeckEndpoint;
+        public int DeckBatteryPct;
+        public bool DeckVigemPlugged;
+        public uint DeckVigemSerial;
+        public bool DeckVigemSuppressed;
+        public int DeckHz;
+        public bool DeckGremlinConnected;
+        public bool ExternalX360Detected;
+        public bool RemoteDeckEnabled;
     }
 
     internal struct ToastMessage
@@ -1874,109 +2030,69 @@ namespace SCXInputBridge
     {
         private const int WatchdogMs = 350;
         private const int GremlinTimeoutMs = 450;
-        private const int KeepaliveMs = 120;
         private const int MaintIntervalMs = 2500;
         private const int StatusHeartbeatMs = 200;
-        private const long HidSleepTimeoutMs = 2000;
+        private const int HidScanIntervalMs = 1500;
+        private const int ExternalDetectIntervalMs = 1000;
+
+        private sealed class ConsumerBus
+        {
+            public readonly int Port;
+            public UdpClient Udp;
+            public Thread Thread;
+            public readonly object SubLock = new object();
+            public IPEndPoint SubEp;
+            public long LastSubMs = -10000;
+            public ushort SubFlags;
+            public byte GremlinMode = 4;
+            public ushort LastClientSeq;
+            public readonly byte[] PushBuf = new byte[54];
+
+            public ConsumerBus(int port) { Port = port; }
+        }
+
+        private sealed class HidSlotWorker
+        {
+            public string DeviceId;
+            public TritonSlotInfo Info;
+            public Thread Thread;
+            public volatile bool Stop;
+        }
 
         public readonly SettingsStore Settings;
         public readonly ProfileStore Profiles = new ProfileStore();
-        private readonly ProfileRuntime _profileRuntime = new ProfileRuntime();
-        private volatile string _autoMatchedProfileId = null;
 
-        public string ActiveActionSetName { get { return _profileRuntime.ActiveSetName; } }
-        public int ActiveActionSetIndex { get { return _profileRuntime.ActiveSetIndex; } }
-
-        public void SelectActionSet(ControllerProfile profile, int idx)
-        {
-            _profileRuntime.SelectActionSetByIndex(profile, idx);
-        }
-
-        public void ClearAutoProfileOverride()
-        {
-            _autoMatchedProfileId = null;
-        }
-
-        private void SyncDesktopActionSet(bool desktop)
-        {
-            string effId = _autoMatchedProfileId ?? Settings.ActiveProfileId;
-            ControllerProfile p = Profiles.GetById(effId);
-            if (p != null)
-            {
-                if (!_profileRuntime.SelectActionSetByName(p, desktop ? "Desktop" : "Gamepad"))
-                {
-                    if (desktop)
-                    {
-                        ControllerProfile desk = Profiles.GetDesktopProfile();
-                        _profileRuntime.SelectActionSetByName(desk, "Desktop");
-                    }
-                    else
-                    {
-                        _profileRuntime.SelectActionSetByIndex(p, 0);
-                    }
-                }
-            }
-        }
-        private readonly ViGEmX360 _pad = new ViGEmX360();
-        private readonly DesktopEmulator _desktop = new DesktopEmulator();
-        private readonly object _stateLock = new object();
-        private readonly object _subLock = new object();
+        private readonly object _sessionsLock = new object();
+        private readonly Dictionary<string, ControllerSession> _sessions = new Dictionary<string, ControllerSession>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, HidSlotWorker> _hidWorkers = new Dictionary<string, HidSlotWorker>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<uint, string> _knownDeckNames = new Dictionary<uint, string>();
         private readonly object _toastLock = new object();
         private readonly Queue<ToastMessage> _toasts = new Queue<ToastMessage>();
 
+        private readonly ConsumerBus _primaryBus = new ConsumerBus(Protocol.Port);
+        private readonly ConsumerBus _deckBus = new ConsumerBus(Protocol.DeckGremlinPort);
+
         private volatile bool _running = false;
-        private Thread _udpThread;
-        private Thread _hidThread;
+        private Thread _hidMgrThread;
+        private Thread _remoteDeckThread;
         private Thread _watchThread;
-        private UdpClient _udp;
+        private UdpClient _remoteDeckUdp;
+        private readonly object _remoteSendLock = new object();
 
-        private IPEndPoint _subEp = null;
-        private long _lastSubMs = -10000;
-        private ushort _subFlags = 0;
-        private byte _gremlinMode = 4;
-        private ushort _lastClientSeq = 0;
-
-        private volatile bool _hidConnected = false;
-        private ushort _hidPid = 0;
-        private byte _batteryPct = 255;
         private volatile bool _steamRunning = false;
         private volatile bool _steamYielded = false;
-        private volatile bool _desktopActiveNow = false;
         private volatile bool _testIsolate = false;
-        private bool _hasRawState = false;
-        private TritonState _lastRawState = new TritonState();
+        private volatile bool _externalX360Detected = false;
 
-        private TritonHidDevice _activeHid = null;
-        private readonly object _hidOpLock = new object();
-
-        private uint _prevRawBtns = 0;
-        private bool _switchDown = false;
-        private long _switchDownMs = 0;
-        private bool _switchFired = false;
-        private uint _suppressMask = 0;
-        private uint _tapPulseTritonMask = 0;
-        private long _tapPulseUntilMs = 0;
-        private long _secondFlipHapticAtMs = 0;
-        private long _lastHidPacketMs = 0;
-
-        private ushort _outBtns = 0;
-        private byte _outLt = 0, _outRt = 0;
-        private short _outLx = 0, _outLy = 0, _outRx = 0, _outRy = 0;
-        private long _lastSubmitMs = 0;
         private long _lastLegacyMs = 0;
         private bool _legacyNonZero = false;
-
-        // Metrics
         private readonly Stopwatch _sw = Stopwatch.StartNew();
-        private int _hidCountWindow = 0;
+
+        // Aggregate metrics
+        private readonly object _metricsLock = new object();
         private int _udpCountWindow = 0;
-        private int _hidHz = 0;
         private int _udpPps = 0;
         private long _lastRateMs = 0;
-        private long _seqGaps = 0;
-        private bool _hasLastSeq = false;
-        private byte _lastSeq = 0;
-
         private readonly double[] _latRing = new double[256];
         private int _latIdx = 0;
         private int _latCount = 0;
@@ -1984,7 +2100,35 @@ namespace SCXInputBridge
         private double _latP95Us = 0.0;
         private double _latMaxUs = 0.0;
 
-        private readonly byte[] _pushBuf = new byte[54];
+        public bool IsExternalX360Detected { get { return _externalX360Detected; } }
+
+        public bool IsDeckGremlinConnected
+        {
+            get
+            {
+                long nowMs = _sw.ElapsedMilliseconds;
+                lock (_deckBus.SubLock)
+                    return _deckBus.SubEp != null && (nowMs - _deckBus.LastSubMs) <= GremlinTimeoutMs;
+            }
+        }
+
+        public string ActiveActionSetName
+        {
+            get
+            {
+                ControllerSession s = GetPrimarySession(true);
+                return s != null ? s.Runtime.ActiveSetName : "Default";
+            }
+        }
+
+        public int ActiveActionSetIndex
+        {
+            get
+            {
+                ControllerSession s = GetPrimarySession(true);
+                return s != null ? s.Runtime.ActiveSetIndex : 0;
+            }
+        }
 
         public DriverEngine(SettingsStore settings)
         {
@@ -1994,24 +2138,38 @@ namespace SCXInputBridge
         public bool Start()
         {
             ViGEmX360.EnsureControllerLabel();
-            // Verify ViGEmBus driver is installed without plugging a phantom Xbox 360 controller while sleeping/off
             if (!ViGEmX360.IsBusPresent())
                 return false;
-
-            _udp = new UdpClient(new IPEndPoint(IPAddress.Loopback, Protocol.Port));
-            _udp.Client.ReceiveTimeout = 50;
 
             _running = true;
             _lastRateMs = _sw.ElapsedMilliseconds;
 
-            _watchThread = new Thread(WatcherLoop) { IsBackground = true, Name = "SC_SteamWatcher" };
-            _udpThread = new Thread(UdpLoop) { IsBackground = true, Name = "SC_UdpLoop" };
-            _hidThread = new Thread(HidLoop) { IsBackground = true, Name = "SC_HidLoop" };
+            StartConsumerBus(_primaryBus, "SC_UdpPrimary41955");
+            StartConsumerBus(_deckBus, "SC_UdpDeck41958");
+
+            _watchThread = new Thread(WatcherLoop) { IsBackground = true, Name = "SC_Watcher" };
+            _hidMgrThread = new Thread(HidManagerLoop) { IsBackground = true, Name = "SC_HidManager" };
+            _remoteDeckThread = new Thread(RemoteDeckLoop) { IsBackground = true, Name = "SC_RemoteDeck41957" };
 
             _watchThread.Start();
-            _udpThread.Start();
-            _hidThread.Start();
+            _hidMgrThread.Start();
+            _remoteDeckThread.Start();
             return true;
+        }
+
+        private void StartConsumerBus(ConsumerBus bus, string threadName)
+        {
+            try
+            {
+                bus.Udp = new UdpClient(new IPEndPoint(IPAddress.Loopback, bus.Port));
+                bus.Udp.Client.ReceiveTimeout = 50;
+                bus.Thread = new Thread(() => ConsumerUdpLoop(bus)) { IsBackground = true, Name = threadName };
+                bus.Thread.Start();
+            }
+            catch
+            {
+                bus.Udp = null;
+            }
         }
 
         public void EnqueueToast(string title, string subtitle, Color accent)
@@ -2038,87 +2196,218 @@ namespace SCXInputBridge
             return false;
         }
 
+        private ControllerSession GetSessionById(string deviceId)
+        {
+            if (string.IsNullOrEmpty(deviceId)) return null;
+            lock (_sessionsLock)
+            {
+                ControllerSession s;
+                return _sessions.TryGetValue(deviceId, out s) ? s : null;
+            }
+        }
+
+        // Returns preferred primary connected session (Steam Controller first, else Steam Deck).
+        private ControllerSession GetPrimarySession(bool allowDisconnected)
+        {
+            lock (_sessionsLock)
+            {
+                ControllerSession firstConnSc = null;
+                ControllerSession firstConnDeck = null;
+                ControllerSession firstAny = null;
+                foreach (KeyValuePair<string, ControllerSession> kv in _sessions)
+                {
+                    ControllerSession s = kv.Value;
+                    if (firstAny == null) firstAny = s;
+                    if (s.Connected)
+                    {
+                        if (s.Kind == ControllerKind.SteamController && firstConnSc == null) firstConnSc = s;
+                        if (s.Kind == ControllerKind.SteamDeck && firstConnDeck == null) firstConnDeck = s;
+                    }
+                }
+                if (firstConnSc != null) return firstConnSc;
+                if (firstConnDeck != null) return firstConnDeck;
+                return allowDisconnected ? firstAny : null;
+            }
+        }
+
+        private ControllerSession GetActiveDeckSession()
+        {
+            lock (_sessionsLock)
+            {
+                ControllerSession best = null;
+                foreach (KeyValuePair<string, ControllerSession> kv in _sessions)
+                {
+                    ControllerSession s = kv.Value;
+                    if (s.Kind == ControllerKind.SteamDeck && s.Connected)
+                    {
+                        if (best == null || s.LastPacketMs > best.LastPacketMs) best = s;
+                    }
+                }
+                return best;
+            }
+        }
+
+        private int CountConnectedLocked()
+        {
+            int n = 0;
+            foreach (KeyValuePair<string, ControllerSession> kv in _sessions)
+                if (kv.Value.Connected) n++;
+            return n;
+        }
+
+        private string MakeUniqueDisplayNameLocked(ControllerKind kind, string hintName)
+        {
+            int idx = 1;
+            foreach (KeyValuePair<string, ControllerSession> kv in _sessions)
+            {
+                if (kv.Value.Kind == kind) idx++;
+            }
+            if (kind == ControllerKind.SteamDeck)
+            {
+                string baseName = string.IsNullOrEmpty(hintName) ? ("Steam Deck #" + idx) : ("Steam Deck — " + hintName);
+                return baseName;
+            }
+            return "Steam Controller #" + idx;
+        }
+
+        private void SyncSessionDesktopActionSet(ControllerSession sess, bool desktop)
+        {
+            string effId = sess.AutoMatchedProfileId ?? Settings.GetProfileForDevice(sess.DeviceId, sess.ControllerType);
+            ControllerProfile p = Profiles.GetById(effId);
+            if (p != null)
+            {
+                if (!sess.Runtime.SelectActionSetByName(p, desktop ? "Desktop" : "Gamepad"))
+                {
+                    if (desktop)
+                    {
+                        ControllerProfile desk = Profiles.GetDesktopProfile(sess.ControllerType);
+                        sess.Runtime.SelectActionSetByName(desk, "Desktop");
+                    }
+                    else
+                    {
+                        sess.Runtime.SelectActionSetByIndex(p, 0);
+                    }
+                }
+            }
+        }
+
+        private void ShowModeToastForSession(ControllerSession sess, bool desktop)
+        {
+            bool multi;
+            lock (_sessionsLock) multi = CountConnectedLocked() > 1;
+            string prefix = multi ? (sess.DisplayName + " — ") : "";
+            if (desktop)
+                EnqueueToast(prefix + "Desktop Mode", "Trackpad mouse & shortcuts active", Color.FromArgb(56, 189, 248));
+            else
+                EnqueueToast(prefix + "Controller Mode", sess.VigemSuppressedByExternal ? "Augmented UDP active (Apollo/Sunshine 360)" : (sess.Pad.FriendlyName + " active"), Color.FromArgb(52, 211, 153));
+        }
+
+        private void FlipSessionStandaloneMode(ControllerSession sess, long nowMs)
+        {
+            bool next = !sess.StandaloneDesktop;
+            SetDeviceStandaloneMode(sess.DeviceId, next, true);
+            FireSessionHaptic(sess, new HapticEvent { Fire = true, Side = Protocol.HapticSideBoth, Cmd = Protocol.HapticCmdClick, GainDb = 0 });
+            if (next)
+                lock (sess.StateLock) { sess.SecondFlipHapticAtMs = nowMs + 115; }
+            else
+                lock (sess.StateLock) { sess.SecondFlipHapticAtMs = 0; }
+        }
+
         public void SetStandaloneMode(bool desktop, bool showToast)
         {
-            bool changed = Settings.StandaloneDesktop != desktop;
             Settings.SetStandaloneDesktop(desktop);
-            SyncDesktopActionSet(desktop);
+            ControllerSession primary = GetPrimarySession(true);
+            if (primary != null)
+                SetDeviceStandaloneMode(primary.DeviceId, desktop, showToast);
+            else if (showToast)
+                EnqueueToast(desktop ? "Desktop Mode" : "Controller Mode", "Applied as default", desktop ? Color.FromArgb(56, 189, 248) : Color.FromArgb(52, 211, 153));
+        }
+
+        public void SetDeviceStandaloneMode(string deviceId, bool desktop, bool showToast)
+        {
+            ControllerSession sess = GetSessionById(deviceId) ?? GetPrimarySession(true);
+            if (sess == null)
+            {
+                Settings.SetStandaloneDesktop(desktop);
+                return;
+            }
+            bool changed;
+            lock (sess.StateLock)
+            {
+                changed = (sess.StandaloneDesktop != desktop);
+                sess.StandaloneDesktop = desktop;
+            }
+            if (sess == GetPrimarySession(true))
+                Settings.SetStandaloneDesktop(desktop);
+            SyncSessionDesktopActionSet(sess, desktop);
             if (changed)
             {
-                if (desktop) ZeroPad(false);
-                else _desktop.ReleaseAll();
-                if (showToast) ShowModeToast(desktop);
+                if (desktop) sess.ZeroPad(false);
+                else sess.Desktop.ReleaseAll();
+                if (showToast) ShowModeToastForSession(sess, desktop);
             }
         }
 
-        private void ShowModeToast(bool desktop)
+        public void SelectActionSet(ControllerProfile profile, int idx)
         {
-            if (desktop)
+            SelectDeviceActionSet(null, profile, idx);
+        }
+
+        public void SelectDeviceActionSet(string deviceId, ControllerProfile profile, int idx)
+        {
+            ControllerSession sess = GetSessionById(deviceId) ?? GetPrimarySession(true);
+            if (sess != null) sess.Runtime.SelectActionSetByIndex(profile, idx);
+        }
+
+        public void ClearAutoProfileOverride()
+        {
+            ClearAutoProfileOverride(null);
+        }
+
+        public void ClearAutoProfileOverride(string deviceId)
+        {
+            if (!string.IsNullOrEmpty(deviceId))
             {
-                EnqueueToast(
-                    "Desktop Mode",
-                    "Mouse + Trackball  •  " + SwitchMeta.Label(Settings.DesktopSwitch),
-                    Color.FromArgb(120, 92, 245));
+                ControllerSession sess = GetSessionById(deviceId);
+                if (sess != null) lock (sess.StateLock) sess.AutoMatchedProfileId = null;
+                return;
+            }
+            lock (_sessionsLock)
+            {
+                foreach (KeyValuePair<string, ControllerSession> kv in _sessions)
+                    lock (kv.Value.StateLock) kv.Value.AutoMatchedProfileId = null;
+            }
+        }
+
+        public void SelectDeviceProfile(string deviceId, string controllerType, string profileId)
+        {
+            string normType = ControllerTypes.Normalize(controllerType);
+            ControllerSession sess = GetSessionById(deviceId);
+            if (sess != null) normType = sess.ControllerType;
+
+            Settings.SetProfileForDevice(deviceId, normType, profileId);
+            if (sess != null)
+            {
+                lock (sess.StateLock) sess.AutoMatchedProfileId = null;
+                ControllerProfile p = Profiles.GetById(profileId);
+                sess.Runtime.SelectActionSetByIndex(p, 0);
+                EnqueueToast(sess.DisplayName + ": " + p.Name, "Switched active profile", Color.FromArgb(56, 189, 248));
             }
             else
             {
-                EnqueueToast(
-                    "Controller Mode",
-                    "Steam Controller (Xinput)  •  Xbox 360",
-                    Color.FromArgb(32, 168, 92));
-            }
-        }
-
-        private void OnProfileActionSetChanged(string newSetName)
-        {
-            if (string.IsNullOrEmpty(newSetName)) return;
-            bool isDesk = string.Equals(newSetName, "Desktop", StringComparison.OrdinalIgnoreCase);
-            bool isPad = string.Equals(newSetName, "Gamepad", StringComparison.OrdinalIgnoreCase);
-            if (isDesk || isPad)
-            {
-                Settings.SetStandaloneDesktop(isDesk);
-                _desktopActiveNow = isDesk;
-                if (isDesk) ZeroPad(true);
-                FireHaptic(new HapticEvent { Fire = true, Side = Protocol.HapticSideBoth, Cmd = Protocol.HapticCmdClick, GainDb = -6 });
-                _secondFlipHapticAtMs = _sw.ElapsedMilliseconds + 90;
-                ShowModeToast(isDesk);
-            }
-            else
-            {
-                EnqueueToast("Action Set: " + newSetName, "Profile: " + Profiles.GetById(_autoMatchedProfileId ?? Settings.ActiveProfileId).Name, Color.FromArgb(26, 159, 255));
-            }
-        }
-
-        private void FlipStandaloneMode(long nowMs)
-        {
-            bool nextDesk = !Settings.StandaloneDesktop;
-            Settings.SetStandaloneDesktop(nextDesk);
-            _desktopActiveNow = nextDesk;
-            _desktop.ReleaseAll();
-            ZeroPad(true);
-            SyncDesktopActionSet(nextDesk);
-            FireHaptic(new HapticEvent { Fire = true, Side = Protocol.HapticSideBoth, Cmd = Protocol.HapticCmdClick, GainDb = -6 });
-            _secondFlipHapticAtMs = nowMs + 90;
-            ShowModeToast(nextDesk);
-        }
-
-        private byte CurrentFlags(bool hasState)
-        {
-            byte f = 0;
-            if (_hidConnected) f |= Protocol.FlagHidConnected;
-            if (_steamYielded) f |= Protocol.FlagSteamYielded;
-            if (_pad.IsPluggedIn) f |= Protocol.FlagVigemPlugged;
-            if (hasState) f |= Protocol.FlagHasStateData;
-            return f;
-        }
-
-        private void FireHaptic(HapticEvent hap)
-        {
-            if (!hap.Fire || _steamYielded) return;
-            lock (_hidOpLock)
-            {
-                if (_activeHid != null)
-                    _activeHid.SendHapticClick(hap.Side, hap.Cmd, unchecked((byte)hap.GainDb));
+                ControllerProfile p = Profiles.GetById(profileId);
+                lock (_sessionsLock)
+                {
+                    foreach (KeyValuePair<string, ControllerSession> kv in _sessions)
+                    {
+                        if (kv.Value.ControllerType == normType)
+                        {
+                            lock (kv.Value.StateLock) kv.Value.AutoMatchedProfileId = null;
+                            kv.Value.Runtime.SelectActionSetByIndex(p, 0);
+                        }
+                    }
+                }
+                EnqueueToast("Profile: " + p.Name, "Set default for " + ControllerTypes.Label(normType), Color.FromArgb(56, 189, 248));
             }
         }
 
@@ -2127,70 +2416,232 @@ namespace SCXInputBridge
             _testIsolate = on;
             if (on)
             {
-                _desktop.ReleaseAll();
-                _desktopActiveNow = false;
-                ZeroPad(false);
+                lock (_sessionsLock)
+                {
+                    foreach (KeyValuePair<string, ControllerSession> kv in _sessions)
+                    {
+                        kv.Value.Desktop.ReleaseAll();
+                        kv.Value.Runtime.ReleaseAll();
+                        lock (kv.Value.StateLock) kv.Value.DesktopActiveNow = false;
+                        kv.Value.ZeroPad(false);
+                    }
+                }
             }
         }
 
         public bool TryGetRawState(out TritonState st)
         {
-            lock (_stateLock)
+            ControllerSession primary = GetPrimarySession(true);
+            if (primary != null)
             {
-                st = _lastRawState;
-                return _hasRawState;
+                lock (primary.StateLock)
+                {
+                    st = primary.LastRawState;
+                    return primary.HasRawState;
+                }
+            }
+            st = new TritonState();
+            return false;
+        }
+
+        public bool TryGetLiveState(string deviceId, out TritonState st, out ushort pid, out byte batt, out bool vigem, out uint serial, out string displayName, out int hz, out bool suppressed)
+        {
+            ControllerSession s = GetSessionById(deviceId) ?? GetPrimarySession(true);
+            if (s != null)
+            {
+                lock (s.StateLock)
+                {
+                    st = s.LastRawState;
+                    pid = s.HidPid;
+                    batt = s.BatteryPct;
+                    vigem = s.Pad.IsPluggedIn;
+                    serial = s.Pad.Serial;
+                    displayName = s.DisplayName;
+                    hz = s.HidHz;
+                    suppressed = s.VigemSuppressedByExternal;
+                    return s.HasRawState;
+                }
+            }
+            st = new TritonState();
+            pid = 0; batt = 255; vigem = false; serial = 0; displayName = "No Controller"; hz = 0; suppressed = false;
+            return false;
+        }
+
+        private void FireSessionHaptic(ControllerSession sess, HapticEvent hap)
+        {
+            if (sess == null || !hap.Fire) return;
+            if (sess.Transport != DeviceTransport.RemoteUdp && _steamYielded) return;
+            SendRawHapticToSession(sess, hap.Side, hap.Cmd, unchecked((byte)hap.GainDb));
+        }
+
+        private void SendRawHapticToSession(ControllerSession sess, byte side, byte cmd, byte gainU8)
+        {
+            if (sess == null) return;
+            if (sess.Transport == DeviceTransport.RemoteUdp)
+            {
+                IPEndPoint ep;
+                lock (sess.StateLock) ep = sess.RemoteEndPoint;
+                if (ep != null)
+                    SendRemoteDeckHaptic(ep, side, cmd, unchecked((sbyte)gainU8));
+                return;
+            }
+            lock (sess.HidOpLock)
+            {
+                if (sess.HidDevice != null && sess.Kind == ControllerKind.SteamController)
+                    sess.HidDevice.SendHapticClick(side, cmd, gainU8);
+            }
+        }
+
+        public void SendRemoteDeckHaptic(IPEndPoint ep, byte side, byte cmd, sbyte gainDb)
+        {
+            if (ep == null) return;
+            byte[] pkt = new byte[8];
+            Buffer.BlockCopy(BitConverter.GetBytes(Protocol.MagicHaptic), 0, pkt, 0, 4);
+            pkt[4] = side;
+            pkt[5] = cmd;
+            pkt[6] = unchecked((byte)gainDb);
+            pkt[7] = 0;
+            lock (_remoteSendLock)
+            {
+                try { if (_remoteDeckUdp != null) _remoteDeckUdp.Send(pkt, pkt.Length, ep); } catch { }
             }
         }
 
         public void TriggerTestHaptic(byte side, byte cmd, sbyte gainDb)
         {
-            FireHaptic(new HapticEvent { Fire = true, Side = side, Cmd = cmd, GainDb = gainDb });
+            TriggerTestHaptic(side, cmd, gainDb, null);
+        }
+
+        public void TriggerTestHaptic(byte side, byte cmd, sbyte gainDb, string deviceId)
+        {
+            ControllerSession sess = GetSessionById(deviceId) ?? GetPrimarySession(true);
+            if (sess != null)
+                FireSessionHaptic(sess, new HapticEvent { Fire = true, Side = side, Cmd = cmd, GainDb = gainDb });
+        }
+
+        public ControllerSessionSnapshot[] GetDeviceSnapshots()
+        {
+            long nowMs = _sw.ElapsedMilliseconds;
+            bool primaryFocused;
+            bool deckFocused;
+            lock (_primaryBus.SubLock)
+                primaryFocused = _primaryBus.SubEp != null && (nowMs - _primaryBus.LastSubMs) <= GremlinTimeoutMs && ((_primaryBus.SubFlags & Protocol.SubFlagAppFocused) != 0);
+            lock (_deckBus.SubLock)
+                deckFocused = _deckBus.SubEp != null && (nowMs - _deckBus.LastSubMs) <= GremlinTimeoutMs && ((_deckBus.SubFlags & Protocol.SubFlagAppFocused) != 0);
+
+            ControllerSession primary = GetPrimarySession(false);
+            List<ControllerSession> snapList = new List<ControllerSession>();
+            lock (_sessionsLock)
+            {
+                foreach (KeyValuePair<string, ControllerSession> kv in _sessions)
+                {
+                    if (kv.Value.Connected || kv.Value.Transport != DeviceTransport.RemoteUdp)
+                        snapList.Add(kv.Value);
+                }
+            }
+
+            List<ControllerSessionSnapshot> outList = new List<ControllerSessionSnapshot>();
+            for (int i = 0; i < snapList.Count; i++)
+            {
+                ControllerSession s = snapList[i];
+                bool focused = (s == primary && primaryFocused) || (s.Kind == ControllerKind.SteamDeck && deckFocused);
+                outList.Add(s.BuildSnapshot(Settings, Profiles, _steamYielded, focused));
+            }
+            outList.Sort((a, b) =>
+            {
+                if (a.Connected != b.Connected) return a.Connected ? -1 : 1;
+                if (a.Kind != b.Kind) return a.Kind.CompareTo(b.Kind);
+                return string.Compare(a.DisplayName, b.DisplayName, StringComparison.OrdinalIgnoreCase);
+            });
+            return outList.ToArray();
         }
 
         public StatsSnapshot GetStats()
         {
             long nowMs = _sw.ElapsedMilliseconds;
             StatsSnapshot s = new StatsSnapshot();
-            lock (_stateLock)
+            s.SeqGaps = 0;
+            ControllerSession primary = GetPrimarySession(true);
+            ControllerSession deck = GetActiveDeckSession();
+
+            lock (_sessionsLock) s.ConnectedDeviceCount = CountConnectedLocked();
+
+            if (primary != null)
             {
-                s.HidConnected = _hidConnected;
-                s.HidPid = _hidPid;
-                s.BatteryPct = _batteryPct;
-                s.VigemPlugged = _pad.IsPluggedIn;
-                s.VigemSerial = _pad.Serial;
-                s.SteamRunning = _steamRunning;
-                s.SteamYielded = _steamYielded;
+                lock (primary.StateLock)
+                {
+                    s.HidConnected = primary.Connected;
+                    s.HidPid = primary.HidPid;
+                    s.BatteryPct = primary.BatteryPct;
+                    s.VigemPlugged = primary.Pad.IsPluggedIn;
+                    s.VigemSerial = primary.Pad.Serial;
+                    s.StandaloneDesktop = primary.StandaloneDesktop;
+                    s.DesktopActiveNow = primary.DesktopActiveNow;
+                    s.OutButtons = primary.OutBtns;
+                    s.OutLt = primary.OutLt;
+                    s.OutRt = primary.OutRt;
+                    s.OutLx = primary.OutLx;
+                    s.OutLy = primary.OutLy;
+                    s.OutRx = primary.OutRx;
+                    s.OutRy = primary.OutRy;
+                    s.HidHz = primary.HidHz;
+                    string effId = primary.AutoMatchedProfileId ?? Settings.GetProfileForDevice(primary.DeviceId, primary.ControllerType);
+                    s.ActiveProfileName = primary.DesktopActiveNow ? "Desktop (Steam Default)" : Profiles.GetById(effId).Name;
+                    s.ActiveActionSetName = primary.Runtime.ActiveSetName;
+                }
+            }
+            else
+            {
+                s.BatteryPct = 255;
                 s.StandaloneDesktop = Settings.StandaloneDesktop;
-                s.DesktopActiveNow = _desktopActiveNow;
-                s.OutButtons = _outBtns;
-                s.OutLt = _outLt;
-                s.OutRt = _outRt;
-                s.OutLx = _outLx;
-                s.OutLy = _outLy;
-                s.OutRx = _outRx;
-                s.OutRy = _outRy;
-                s.HidHz = _hidHz;
+                s.ActiveProfileName = Profiles.GetById(Settings.ActiveProfileId).Name;
+                s.ActiveActionSetName = "Default";
+            }
+
+            if (deck != null)
+            {
+                lock (deck.StateLock)
+                {
+                    s.DeckConnected = deck.Connected;
+                    s.DeckDisplayName = deck.DisplayName;
+                    s.DeckEndpoint = deck.EndpointInfo;
+                    s.DeckBatteryPct = deck.BatteryPct;
+                    s.DeckVigemPlugged = deck.Pad.IsPluggedIn;
+                    s.DeckVigemSerial = deck.Pad.Serial;
+                    s.DeckVigemSuppressed = deck.VigemSuppressedByExternal;
+                    s.DeckHz = deck.HidHz;
+                }
+            }
+            else
+            {
+                s.DeckBatteryPct = 255;
+            }
+
+            s.SteamRunning = _steamRunning;
+            s.SteamYielded = _steamYielded;
+            s.ExternalX360Detected = _externalX360Detected;
+            s.RemoteDeckEnabled = Settings.RemoteDeckEnabled;
+            s.DeckGremlinConnected = IsDeckGremlinConnected;
+
+            lock (_metricsLock)
+            {
                 s.UdpPps = _udpPps;
-                s.SeqGaps = _seqGaps;
                 s.LatAvgUs = _latAvgUs;
                 s.LatP95Us = _latP95Us;
                 s.LatMaxUs = _latMaxUs;
             }
-            lock (_subLock)
+            lock (_primaryBus.SubLock)
             {
-                s.GremlinConnected = _subEp != null && (nowMs - _lastSubMs) <= GremlinTimeoutMs;
-                s.GremlinMode = _gremlinMode;
-                s.AppFocused = s.GremlinConnected && ((_subFlags & Protocol.SubFlagAppFocused) != 0);
+                s.GremlinConnected = _primaryBus.SubEp != null && (nowMs - _primaryBus.LastSubMs) <= GremlinTimeoutMs;
+                s.GremlinMode = _primaryBus.GremlinMode;
+                s.AppFocused = s.GremlinConnected && ((_primaryBus.SubFlags & Protocol.SubFlagAppFocused) != 0);
             }
-            string effId = _autoMatchedProfileId ?? Settings.ActiveProfileId;
-            s.ActiveProfileName = _desktopActiveNow ? "Desktop (Steam Default)" : Profiles.GetById(effId).Name;
-            s.ActiveActionSetName = _profileRuntime.ActiveSetName;
             return s;
         }
 
         private void RecordLatencyUs(double us)
         {
-            lock (_stateLock)
+            lock (_metricsLock)
             {
                 _latRing[_latIdx] = us;
                 _latIdx = (_latIdx + 1) & 255;
@@ -2202,12 +2653,10 @@ namespace SCXInputBridge
         private void RefreshRateMetrics(long nowMs)
         {
             if (nowMs - _lastRateMs < 1000) return;
-            lock (_stateLock)
+            lock (_metricsLock)
             {
                 double dtSec = Math.Max(0.25, (nowMs - _lastRateMs) / 1000.0);
-                _hidHz = (int)Math.Round(_hidCountWindow / dtSec);
                 _udpPps = (int)Math.Round(_udpCountWindow / dtSec);
-                _hidCountWindow = 0;
                 _udpCountWindow = 0;
                 _lastRateMs = nowMs;
 
@@ -2215,628 +2664,697 @@ namespace SCXInputBridge
                 {
                     double[] tmp = new double[_latCount];
                     double sum = 0.0;
-                    for (int i = 0; i < _latCount; i++)
-                    {
-                        double v = _latRing[i];
-                        tmp[i] = v;
-                        sum += v;
-                    }
+                    for (int i = 0; i < _latCount; i++) { tmp[i] = _latRing[i]; sum += _latRing[i]; }
                     Array.Sort(tmp);
                     _latAvgUs = sum / _latCount;
-                    int p95Idx = Math.Min(_latCount - 1, (int)(_latCount * 0.95));
-                    _latP95Us = tmp[p95Idx];
+                    _latP95Us = tmp[Math.Min(_latCount - 1, (int)(_latCount * 0.95))];
                 }
             }
         }
 
-        private void ZeroPad(bool force)
+        private byte FlagsForSession(ControllerSession sess, bool hasState)
         {
-            lock (_stateLock)
-            {
-                if (!force && _outBtns == 0 && _outLt == 0 && _outRt == 0 &&
-                    _outLx == 0 && _outLy == 0 && _outRx == 0 && _outRy == 0)
-                    return;
-                _outBtns = 0; _outLt = 0; _outRt = 0;
-                _outLx = 0; _outLy = 0; _outRx = 0; _outRy = 0;
-                _lastSubmitMs = _sw.ElapsedMilliseconds;
-            }
-            _pad.SubmitReport(0, 0, 0, 0, 0, 0, 0);
+            byte f = 0;
+            if (sess != null && sess.Connected) f |= Protocol.FlagHidConnected;
+            if (sess != null && sess.Transport != DeviceTransport.RemoteUdp && _steamYielded) f |= Protocol.FlagSteamYielded;
+            if (sess != null && sess.Pad.IsPluggedIn) f |= Protocol.FlagVigemPlugged;
+            if (hasState) f |= Protocol.FlagHasStateData;
+            if (sess != null && (sess.ExternalFlagFromRemote || sess.VigemSuppressedByExternal)) f |= Protocol.FlagExternalXInputActive;
+            return f;
         }
 
-        private void WatcherLoop()
+        private void PushToBus(ConsumerBus bus, ControllerSession sess, ref TritonState st)
         {
-            bool prevYielded = _steamYielded;
-            while (_running)
-            {
-                bool steamUp = false;
-                try { var ps = Process.GetProcessesByName("steam"); steamUp = ps != null && ps.Length > 0; } catch { }
-
-                _steamRunning = steamUp;
-                bool wantYield = steamUp && Settings.YieldToSteam;
-                _steamYielded = wantYield;
-
-                if (wantYield != prevYielded)
-                {
-                    prevYielded = wantYield;
-                    if (wantYield)
-                        EnqueueToast("Yielded to Steam", "Driver paused while Steam is open", Color.FromArgb(215, 140, 32));
-                    else if (_hidConnected)
-                    {
-                        Profiles.ReloadSteamDesktopIfChanged(false);
-                        EnqueueToast("Resumed from Steam", "Steam Controller (Xinput) active", Color.FromArgb(32, 168, 92));
-                    }
-                }
-
-                if (wantYield)
-                {
-                    ZeroPad(false);
-                    _desktop.ReleaseAll();
-                    _desktopActiveNow = false;
-                    if (_pad.IsPluggedIn)
-                        _pad.Disconnect();
-                }
-                else
-                {
-                    // Only expose virtual Xbox 360 in Windows Game Controllers while the physical controller is awake
-                    bool wantPad = _hidConnected;
-                    if (wantPad && !_pad.IsPluggedIn)
-                        _pad.Connect();
-                    else if (!wantPad && _pad.IsPluggedIn)
-                    {
-                        ZeroPad(false);
-                        _pad.Disconnect();
-                    }
-
-                    // Per-app profile auto-switching (does not override external UDP focused apps like Gremlin)
-                    if (_hidConnected && Settings.AutoSwitchProfiles)
-                    {
-                        string fgExe = Native.GetForegroundProcessExeName();
-                        ControllerProfile match = Profiles.FindByAppExe(fgExe);
-                        string nextAuto = match != null ? match.Id : null;
-                        if (!string.Equals(nextAuto, _autoMatchedProfileId, StringComparison.OrdinalIgnoreCase))
-                        {
-                            _autoMatchedProfileId = nextAuto;
-                            ControllerProfile nowP = Profiles.GetById(nextAuto ?? Settings.ActiveProfileId);
-                            EnqueueToast("Profile: " + nowP.Name, match != null ? ("Auto-switched for " + fgExe) : "Restored default profile", Color.FromArgb(56, 189, 248));
-                        }
-                    }
-                    else if (_autoMatchedProfileId != null)
-                    {
-                        _autoMatchedProfileId = null;
-                    }
-                }
-
-                RefreshRateMetrics(_sw.ElapsedMilliseconds);
-                Thread.Sleep(500);
-            }
-        }
-
-        private void PushStatusHeartbeat()
-        {
-            IPEndPoint ep;
-            ushort echo;
-            lock (_subLock)
-            {
-                if (_subEp == null) return;
-                ep = _subEp;
-                echo = _lastClientSeq;
-            }
-            Array.Clear(_pushBuf, 0, _pushBuf.Length);
-            Buffer.BlockCopy(BitConverter.GetBytes(Protocol.MagicPush), 0, _pushBuf, 0, 4);
-            _pushBuf[4] = CurrentFlags(false);
-            _pushBuf[5] = 0; _pushBuf[6] = 0; _pushBuf[7] = _batteryPct;
-            Buffer.BlockCopy(BitConverter.GetBytes(echo), 0, _pushBuf, 52, 2);
-            try { _udp.Send(_pushBuf, _pushBuf.Length, ep); lock (_stateLock) { _udpCountWindow++; } } catch { }
-        }
-
-        private void PushState(ref TritonState st)
-        {
+            if (bus.Udp == null) return;
             IPEndPoint ep;
             ushort echo;
             long nowMs = _sw.ElapsedMilliseconds;
-            lock (_subLock)
+            lock (bus.SubLock)
             {
-                if (_subEp == null || (nowMs - _lastSubMs) > GremlinTimeoutMs) return;
-                ep = _subEp;
-                echo = _lastClientSeq;
+                if (bus.SubEp == null || (nowMs - bus.LastSubMs) > GremlinTimeoutMs) return;
+                ep = bus.SubEp;
+                echo = bus.LastClientSeq;
             }
-
-            Buffer.BlockCopy(BitConverter.GetBytes(Protocol.MagicPush), 0, _pushBuf, 0, 4);
-            _pushBuf[4] = CurrentFlags(true);
-            _pushBuf[5] = st.ReportId;
-            _pushBuf[6] = st.Seq;
-            _pushBuf[7] = _batteryPct;
-            Buffer.BlockCopy(BitConverter.GetBytes(st.Buttons), 0, _pushBuf, 8, 4);
-            Buffer.BlockCopy(BitConverter.GetBytes(st.TrigL), 0, _pushBuf, 12, 2);
-            Buffer.BlockCopy(BitConverter.GetBytes(st.TrigR), 0, _pushBuf, 14, 2);
-            Buffer.BlockCopy(BitConverter.GetBytes(st.Lsx), 0, _pushBuf, 16, 2);
-            Buffer.BlockCopy(BitConverter.GetBytes(st.Lsy), 0, _pushBuf, 18, 2);
-            Buffer.BlockCopy(BitConverter.GetBytes(st.Rsx), 0, _pushBuf, 20, 2);
-            Buffer.BlockCopy(BitConverter.GetBytes(st.Rsy), 0, _pushBuf, 22, 2);
-            Buffer.BlockCopy(BitConverter.GetBytes(st.Lpx), 0, _pushBuf, 24, 2);
-            Buffer.BlockCopy(BitConverter.GetBytes(st.Lpy), 0, _pushBuf, 26, 2);
-            Buffer.BlockCopy(BitConverter.GetBytes(st.Lpp), 0, _pushBuf, 28, 2);
-            Buffer.BlockCopy(BitConverter.GetBytes(st.Rpx), 0, _pushBuf, 30, 2);
-            Buffer.BlockCopy(BitConverter.GetBytes(st.Rpy), 0, _pushBuf, 32, 2);
-            Buffer.BlockCopy(BitConverter.GetBytes(st.Rpp), 0, _pushBuf, 34, 2);
-            Buffer.BlockCopy(BitConverter.GetBytes(st.ImuTs), 0, _pushBuf, 36, 4);
-            Buffer.BlockCopy(BitConverter.GetBytes(st.Ax), 0, _pushBuf, 40, 2);
-            Buffer.BlockCopy(BitConverter.GetBytes(st.Ay), 0, _pushBuf, 42, 2);
-            Buffer.BlockCopy(BitConverter.GetBytes(st.Az), 0, _pushBuf, 44, 2);
-            Buffer.BlockCopy(BitConverter.GetBytes(st.Gx), 0, _pushBuf, 46, 2);
-            Buffer.BlockCopy(BitConverter.GetBytes(st.Gy), 0, _pushBuf, 48, 2);
-            Buffer.BlockCopy(BitConverter.GetBytes(st.Gz), 0, _pushBuf, 50, 2);
-            Buffer.BlockCopy(BitConverter.GetBytes(echo), 0, _pushBuf, 52, 2);
-            try { _udp.Send(_pushBuf, _pushBuf.Length, ep); lock (_stateLock) { _udpCountWindow++; } } catch { }
+            byte[] buf = bus.PushBuf;
+            Buffer.BlockCopy(BitConverter.GetBytes(Protocol.MagicPush), 0, buf, 0, 4);
+            buf[4] = FlagsForSession(sess, true);
+            buf[5] = st.ReportId;
+            buf[6] = st.Seq;
+            buf[7] = sess != null ? sess.BatteryPct : (byte)255;
+            Buffer.BlockCopy(BitConverter.GetBytes(st.Buttons), 0, buf, 8, 4);
+            Buffer.BlockCopy(BitConverter.GetBytes(st.TrigL), 0, buf, 12, 2);
+            Buffer.BlockCopy(BitConverter.GetBytes(st.TrigR), 0, buf, 14, 2);
+            Buffer.BlockCopy(BitConverter.GetBytes(st.Lsx), 0, buf, 16, 2);
+            Buffer.BlockCopy(BitConverter.GetBytes(st.Lsy), 0, buf, 18, 2);
+            Buffer.BlockCopy(BitConverter.GetBytes(st.Rsx), 0, buf, 20, 2);
+            Buffer.BlockCopy(BitConverter.GetBytes(st.Rsy), 0, buf, 22, 2);
+            Buffer.BlockCopy(BitConverter.GetBytes(st.Lpx), 0, buf, 24, 2);
+            Buffer.BlockCopy(BitConverter.GetBytes(st.Lpy), 0, buf, 26, 2);
+            Buffer.BlockCopy(BitConverter.GetBytes(st.Lpp), 0, buf, 28, 2);
+            Buffer.BlockCopy(BitConverter.GetBytes(st.Rpx), 0, buf, 30, 2);
+            Buffer.BlockCopy(BitConverter.GetBytes(st.Rpy), 0, buf, 32, 2);
+            Buffer.BlockCopy(BitConverter.GetBytes(st.Rpp), 0, buf, 34, 2);
+            Buffer.BlockCopy(BitConverter.GetBytes(st.ImuTs), 0, buf, 36, 4);
+            Buffer.BlockCopy(BitConverter.GetBytes(st.Ax), 0, buf, 40, 2);
+            Buffer.BlockCopy(BitConverter.GetBytes(st.Ay), 0, buf, 42, 2);
+            Buffer.BlockCopy(BitConverter.GetBytes(st.Az), 0, buf, 44, 2);
+            Buffer.BlockCopy(BitConverter.GetBytes(st.Gx), 0, buf, 46, 2);
+            Buffer.BlockCopy(BitConverter.GetBytes(st.Gy), 0, buf, 48, 2);
+            Buffer.BlockCopy(BitConverter.GetBytes(st.Gz), 0, buf, 50, 2);
+            Buffer.BlockCopy(BitConverter.GetBytes(echo), 0, buf, 52, 2);
+            try { bus.Udp.Send(buf, buf.Length, ep); lock (_metricsLock) { _udpCountWindow++; } } catch { }
         }
 
-        private void ApplyStateToX360(ref TritonState st, long readDoneTicks, long nowMs, ushort suppressXusbMask)
+        private void PushHeartbeatToBus(ConsumerBus bus, ControllerSession sess)
         {
-            short lx, ly, rx, ry;
-            Protocol.ApplyRadialDeadzone(st.Lsx, st.Lsy, Protocol.StickDeadzone, out lx, out ly);
-            Protocol.ApplyRadialDeadzone(st.Rsx, st.Rsy, Protocol.StickDeadzone, out rx, out ry);
-            ushort outBtns = Protocol.MapButtonsToXusb(st.Buttons);
-            if (suppressXusbMask != 0)
-                outBtns = (ushort)(outBtns & ~suppressXusbMask);
-            byte outLt = Protocol.MapTriggerToByte(st.TrigL);
-            byte outRt = Protocol.MapTriggerToByte(st.TrigR);
-            short outLx = lx, outLy = ly, outRx = rx, outRy = ry;
-
-            bool changed;
-            bool nonZero = (outBtns != 0 || outLt != 0 || outRt != 0 || outLx != 0 || outLy != 0 || outRx != 0 || outRy != 0);
-            lock (_stateLock)
+            if (bus.Udp == null) return;
+            IPEndPoint ep;
+            ushort echo;
+            long nowMs = _sw.ElapsedMilliseconds;
+            lock (bus.SubLock)
             {
-                changed = (outBtns != _outBtns || outLt != _outLt || outRt != _outRt ||
-                           outLx != _outLx || outLy != _outLy || outRx != _outRx || outRy != _outRy);
-                if (!changed && (!nonZero || (nowMs - _lastSubmitMs) < KeepaliveMs))
-                    return;
-                _outBtns = outBtns; _outLt = outLt; _outRt = outRt;
-                _outLx = outLx; _outLy = outLy; _outRx = outRx; _outRy = outRy;
-                _lastSubmitMs = nowMs;
+                if (bus.SubEp == null || (nowMs - bus.LastSubMs) > GremlinTimeoutMs) return;
+                ep = bus.SubEp;
+                echo = bus.LastClientSeq;
             }
-
-            if (_pad.IsPluggedIn)
-            {
-                _pad.SubmitReport(outBtns, outLt, outRt, outLx, outLy, outRx, outRy);
-                long doneTicks = Stopwatch.GetTimestamp();
-                double us = (doneTicks - readDoneTicks) * 1000000.0 / Stopwatch.Frequency;
-                if (us >= 0.0 && us < 500000.0)
-                    RecordLatencyUs(us);
-            }
+            byte[] hb = new byte[54];
+            Buffer.BlockCopy(BitConverter.GetBytes(Protocol.MagicPush), 0, hb, 0, 4);
+            hb[4] = FlagsForSession(sess, false);
+            hb[7] = sess != null ? sess.BatteryPct : (byte)255;
+            Buffer.BlockCopy(BitConverter.GetBytes(echo), 0, hb, 52, 2);
+            try { bus.Udp.Send(hb, hb.Length, ep); } catch { }
         }
 
-        private TritonHidDevice OpenActiveSlot()
+        private void ProcessSessionPacket(ControllerSession sess, ref TritonState st, long readDoneTicks, long nowMs)
         {
-            TritonSlotInfo[] slots = TritonHidDevice.FindDevices();
-            for (int i = 0; i < slots.Length; i++)
+            bool isRemoteDeck = (sess.Kind == ControllerKind.SteamDeck && sess.Transport == DeviceTransport.RemoteUdp);
+            bool suppressed;
+            if (isRemoteDeck)
             {
-                if (!_running || _steamYielded) return null;
-                TritonHidDevice dev = new TritonHidDevice(slots[i]);
-                if (!dev.Open()) { dev.Dispose(); continue; }
-                byte[] buf;
-                int n = dev.ReadPacket(120, out buf);
-                if (n > 0)
+                suppressed = sess.ExternalFlagFromRemote ||
+                             Settings.RemoteDeckViGEmMode == RemoteViGEmMode.Never ||
+                             (Settings.RemoteDeckViGEmMode == RemoteViGEmMode.Auto && _externalX360Detected);
+            }
+            else
+            {
+                suppressed = false;
+            }
+
+            bool wasConnected;
+            lock (sess.StateLock)
+            {
+                wasConnected = sess.Connected;
+                sess.Connected = true;
+                sess.LastPacketMs = nowMs;
+                sess.HasRawState = true;
+                sess.LastRawState = st;
+                sess.PacketCountWindow++;
+                sess.VigemSuppressedByExternal = suppressed;
+            }
+
+            if (!wasConnected && isRemoteDeck)
+                EnqueueToast(sess.DisplayName + " Connected", suppressed ? "Augmented UDP active (Apollo/Sunshine 360)" : "Steam Deck (Xinput) ready", Color.FromArgb(56, 189, 248));
+
+            ControllerSession primary = GetPrimarySession(false);
+            bool isPrimary = (primary == sess);
+
+            // Always stream to localhost consumer buses
+            if (isPrimary)
+                PushToBus(_primaryBus, sess, ref st);
+            if (sess.Kind == ControllerKind.SteamDeck)
+                PushToBus(_deckBus, sess, ref st);
+
+            if (!isRemoteDeck && _steamYielded)
+            {
+                sess.Runtime.ReleaseAll();
+                sess.Desktop.ReleaseAll();
+                sess.ZeroPad(true);
+                return;
+            }
+
+            if (_testIsolate)
+            {
+                sess.Runtime.ReleaseAll();
+                sess.Desktop.ReleaseAll();
+                sess.ZeroPad(false);
+                return;
+            }
+
+            // Pick active consumer bus for focus/mode state
+            ConsumerBus bus = isPrimary ? _primaryBus : (sess.Kind == ControllerKind.SteamDeck ? _deckBus : _primaryBus);
+            bool clientConnected;
+            bool appFocused;
+            byte gMode;
+            lock (bus.SubLock)
+            {
+                clientConnected = bus.SubEp != null && (nowMs - bus.LastSubMs) <= GremlinTimeoutMs;
+                appFocused = clientConnected && ((bus.SubFlags & Protocol.SubFlagAppFocused) != 0);
+                gMode = bus.GremlinMode;
+            }
+
+            string autoProfId;
+            bool standaloneDesktop;
+            uint prevBtns;
+            bool prevDesktopActive;
+            lock (sess.StateLock)
+            {
+                autoProfId = sess.AutoMatchedProfileId;
+                standaloneDesktop = sess.StandaloneDesktop;
+                prevBtns = sess.PrevRawBtns;
+                sess.PrevRawBtns = st.Buttons;
+                prevDesktopActive = sess.DesktopActiveNow;
+            }
+
+            bool hasAppProfile = !string.IsNullOrEmpty(autoProfId);
+            bool inGameContext = appFocused || hasAppProfile;
+            bool useDesktop = (!inGameContext) && standaloneDesktop;
+
+            if (useDesktop != prevDesktopActive)
+            {
+                lock (sess.StateLock) sess.DesktopActiveNow = useDesktop;
+                if (useDesktop) sess.ZeroPad(false);
+                else sess.Desktop.ReleaseAll();
+            }
+
+            // Customizable Desktop <-> Controller switch when no game client or AppExe profile is active
+            uint suppressTritonMask = 0;
+            if (!inGameContext)
+            {
+                DesktopSwitchBinding swBind = Settings.DesktopSwitch;
+                uint swMask = SwitchMeta.ButtonMask(swBind);
+                if (swMask != 0)
                 {
-                    TritonState probeSt;
-                    byte probeBatt;
-                    bool awake = TritonHidDevice.ParsePacket(buf, n, out probeSt, out probeBatt) || probeBatt <= 100;
-                    if (awake) return dev;
+                    bool allDown = (st.Buttons & swMask) == swMask;
+                    if (SwitchMeta.IsHold(swBind))
+                    {
+                        if (allDown)
+                        {
+                            suppressTritonMask |= swMask;
+                            if (!sess.SwitchDown)
+                            {
+                                sess.SwitchDown = true;
+                                sess.SwitchDownMs = nowMs;
+                                sess.SwitchFired = false;
+                            }
+                            else if (!sess.SwitchFired && (nowMs - sess.SwitchDownMs) >= Settings.DesktopSwitchHoldMs)
+                            {
+                                sess.SwitchFired = true;
+                                FlipSessionStandaloneMode(sess, nowMs);
+                            }
+                        }
+                        else if (sess.SwitchDown)
+                        {
+                            bool wasTap = !sess.SwitchFired;
+                            sess.SwitchDown = false;
+                            sess.SwitchFired = false;
+                            if (wasTap)
+                            {
+                                sess.TapPulseTritonMask = swMask;
+                                sess.TapPulseUntilMs = nowMs + 60;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        bool anyEdge = ((st.Buttons & swMask) & ~(prevBtns & swMask)) != 0;
+                        if (allDown && anyEdge)
+                        {
+                            FlipSessionStandaloneMode(sess, nowMs);
+                            sess.SuppressMask = swMask;
+                        }
+                        if ((st.Buttons & sess.SuppressMask) != 0)
+                            suppressTritonMask |= sess.SuppressMask;
+                        else
+                            sess.SuppressMask = 0;
+                    }
                 }
-                dev.Dispose();
             }
-            return null;
-        }
-
-        private void CloseActiveHid()
-        {
-            lock (_hidOpLock)
+            else
             {
-                if (_activeHid != null)
-                {
-                    try { _activeHid.Dispose(); } catch { }
-                    _activeHid = null;
-                }
+                sess.SwitchDown = false;
+                sess.SwitchFired = false;
+                sess.SuppressMask = 0;
+                sess.TapPulseTritonMask = 0;
+                sess.TapPulseUntilMs = 0;
             }
-            _hidConnected = false;
-            _hidPid = 0;
-            _hasLastSeq = false;
-            _prevRawBtns = 0;
-            _switchDown = false;
-            _switchFired = false;
-            _suppressMask = 0;
-            _tapPulseTritonMask = 0;
-            _tapPulseUntilMs = 0;
-            _desktopActiveNow = false;
-            _desktop.ReleaseAll();
+
+            if (appFocused && !hasAppProfile)
+            {
+                sess.Runtime.ReleaseAll();
+                sess.ApplyRawToX360(ref st, readDoneTicks, nowMs, SwitchMeta.TritonMaskToXusb(suppressTritonMask), true, suppressed, RecordLatencyUs);
+            }
+            else
+            {
+                ControllerProfile effProf = Profiles.GetById(autoProfId ?? Settings.GetProfileForDevice(sess.DeviceId, sess.ControllerType));
+                bool desktopNow;
+                lock (sess.StateLock) desktopNow = sess.DesktopActiveNow;
+                if (desktopNow)
+                {
+                    bool hasDesktopSet = false;
+                    for (int si = 0; si < effProf.ActionSets.Count; si++)
+                        if (string.Equals(effProf.ActionSets[si].Name, "Desktop", StringComparison.OrdinalIgnoreCase))
+                        { hasDesktopSet = true; break; }
+                    if (!hasDesktopSet) effProf = Profiles.GetDesktopProfile(sess.ControllerType);
+                }
+
+                if (clientConnected && appFocused && effProf != null && effProf.ActionSets.Count > 1 && gMode < effProf.ActionSets.Count)
+                    sess.Runtime.SelectActionSetByIndex(effProf, gMode);
+
+                TritonState stForProfile = st;
+                uint effSuppress = suppressTritonMask;
+                if (sess.TapPulseTritonMask != 0 && nowMs < sess.TapPulseUntilMs)
+                {
+                    stForProfile.Buttons |= sess.TapPulseTritonMask;
+                    effSuppress &= ~sess.TapPulseTritonMask;
+                }
+                else if (sess.TapPulseTritonMask != 0)
+                {
+                    sess.TapPulseTritonMask = 0;
+                }
+
+                ushort pb;
+                byte plt, prt;
+                short plx, ply, prx, pry;
+                double nowSec = nowMs / 1000.0;
+                sess.Runtime.Process(
+                    effProf,
+                    ref stForProfile,
+                    prevBtns,
+                    nowSec,
+                    nowMs,
+                    effSuppress,
+                    hap => FireSessionHaptic(sess, hap),
+                    setName => { if (Settings.ShowModeToasts) EnqueueToast(sess.DisplayName + ": " + setName, effProf.Name, Color.FromArgb(56, 189, 248)); },
+                    out pb, out plt, out prt, out plx, out ply, out prx, out pry);
+
+                sess.SubmitX360(pb, plt, prt, plx, ply, prx, pry, nowMs, true, suppressed, RecordLatencyUs, readDoneTicks);
+            }
         }
 
-        private void HidLoop()
+        private void HidManagerLoop()
         {
-            long lastMaintMs = 0;
-            long lastHbMs = 0;
-            long lastProbeMs = -5000;
-
             while (_running)
             {
-                long nowMs = _sw.ElapsedMilliseconds;
-                double nowSec = _sw.Elapsed.TotalSeconds;
-                RefreshRateMetrics(nowMs);
-
-                if (_secondFlipHapticAtMs > 0 && nowMs >= _secondFlipHapticAtMs)
+                try
                 {
-                    _secondFlipHapticAtMs = 0;
-                    FireHaptic(new HapticEvent { Fire = true, Side = Protocol.HapticSideBoth, Cmd = Protocol.HapticCmdClick, GainDb = -6 });
+                    TritonSlotInfo[] found = TritonHidDevice.FindDevices();
+                    HashSet<string> presentIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                    for (int i = 0; i < found.Length; i++)
+                    {
+                        TritonSlotInfo info = found[i];
+                        string devId = "hid_" + Protocol.Fnv1a32(Encoding.UTF8.GetBytes(info.Path.ToLowerInvariant())).ToString("x8");
+                        presentIds.Add(devId);
+
+                        bool exists;
+                        lock (_sessionsLock) exists = _hidWorkers.ContainsKey(devId);
+                        if (!exists)
+                        {
+                            bool isDeck = Protocol.IsNeptunePid(info.Pid);
+                            ControllerKind kind = isDeck ? ControllerKind.SteamDeck : ControllerKind.SteamController;
+                            DeviceTransport tr = isDeck ? DeviceTransport.HidDirectDeck
+                                : (info.Pid == Protocol.PidWired ? DeviceTransport.HidWired
+                                : (info.Pid == Protocol.PidBle ? DeviceTransport.HidBle : DeviceTransport.HidWireless));
+
+                            ControllerSession sess;
+                            lock (_sessionsLock)
+                            {
+                                string name = MakeUniqueDisplayNameLocked(kind, isDeck ? "USB" : null);
+                                sess = new ControllerSession(devId, kind, tr, name, Protocol.PidLabel(info.Pid), info.Pid);
+                                _sessions[devId] = sess;
+                            }
+
+                            HidSlotWorker worker = new HidSlotWorker { DeviceId = devId, Info = info };
+                            worker.Thread = new Thread(() => HidSlotLoop(worker, sess)) { IsBackground = true, Name = "SC_Hid_" + devId };
+                            lock (_sessionsLock) _hidWorkers[devId] = worker;
+                            worker.Thread.Start();
+                        }
+                    }
+
+                    // Stop workers whose HID paths vanished
+                    List<string> stale = new List<string>();
+                    lock (_sessionsLock)
+                    {
+                        foreach (KeyValuePair<string, HidSlotWorker> kv in _hidWorkers)
+                            if (!presentIds.Contains(kv.Key)) stale.Add(kv.Key);
+                    }
+                    for (int i = 0; i < stale.Count; i++)
+                    {
+                        string id = stale[i];
+                        HidSlotWorker w = null;
+                        ControllerSession s = null;
+                        lock (_sessionsLock)
+                        {
+                            if (_hidWorkers.TryGetValue(id, out w)) { w.Stop = true; _hidWorkers.Remove(id); }
+                            if (_sessions.TryGetValue(id, out s)) _sessions.Remove(id);
+                        }
+                        if (w != null && w.Thread != null && w.Thread.IsAlive) w.Thread.Join(300);
+                        if (s != null) s.Dispose();
+                    }
                 }
+                catch { }
 
-                if (_steamYielded)
-                {
-                    if (_activeHid != null) { CloseActiveHid(); ZeroPad(false); }
-                    if (_pad.IsPluggedIn) _pad.Disconnect();
-                    if (nowMs - lastHbMs >= StatusHeartbeatMs) { PushStatusHeartbeat(); lastHbMs = nowMs; }
+                for (int i = 0; i < HidScanIntervalMs && _running; i += 100)
                     Thread.Sleep(100);
-                    continue;
-                }
-
-                if (_activeHid == null)
-                {
-                    if (nowMs - lastHbMs >= StatusHeartbeatMs) { PushStatusHeartbeat(); lastHbMs = nowMs; }
-                    if (nowMs - lastProbeMs < 400) { Thread.Sleep(40); continue; }
-                    lastProbeMs = nowMs;
-                    TritonHidDevice found = OpenActiveSlot();
-                    if (found != null)
-                    {
-                        lock (_hidOpLock) { _activeHid = found; }
-                        _hidConnected = true;
-                        _hidPid = found.Info.Pid;
-                        _lastHidPacketMs = _sw.ElapsedMilliseconds;
-                        // Always wake into Controller Mode and sync any edits made in Steam Desktop Config
-                        Profiles.ReloadSteamDesktopIfChanged(false);
-                        Settings.SetStandaloneDesktop(false);
-                        _desktopActiveNow = false;
-                        _desktop.ReleaseAll();
-                        SyncDesktopActionSet(false);
-                        if (!_steamYielded && !_pad.IsPluggedIn)
-                            _pad.Connect();
-                        found.SendMaintenance(true);
-                        lastMaintMs = _sw.ElapsedMilliseconds;
-                        string battSuffix = (_batteryPct >= 1 && _batteryPct <= 100) ? ("  •  Batt " + _batteryPct + "%") : "";
-                        EnqueueToast("Controller Mode", "Steam Controller (Xinput) connected" + battSuffix, Color.FromArgb(32, 168, 92));
-                        PushStatusHeartbeat();
-                        lastHbMs = _sw.ElapsedMilliseconds;
-                    }
-                    continue;
-                }
-
-                if (nowMs - lastMaintMs >= MaintIntervalMs)
-                {
-                    lock (_hidOpLock) { if (_activeHid != null) _activeHid.SendMaintenance(true); }
-                    lastMaintMs = nowMs;
-                }
-
-                TritonHidDevice dev;
-                lock (_hidOpLock) { dev = _activeHid; }
-                if (dev == null) continue;
-
-                uint readTimeout = (_profileRuntime.IsCoasting || (_desktopActiveNow && _desktop.Trackball.IsCoasting)) ? 10u : 40u;
-                byte[] buf;
-                int n = dev.ReadPacket(readTimeout, out buf);
-                long readDoneTicks = Stopwatch.GetTimestamp();
-                nowMs = _sw.ElapsedMilliseconds;
-                nowSec = _sw.Elapsed.TotalSeconds;
-
-                if (n < 0)
-                {
-                    CloseActiveHid();
-                    _profileRuntime.ReleaseAll();
-                    ZeroPad(false);
-                    if (_pad.IsPluggedIn) _pad.Disconnect();
-                    EnqueueToast("Controller Disconnected", "Virtual Xbox 360 gamepad removed", Color.FromArgb(110, 120, 136));
-                    PushStatusHeartbeat();
-                    lastHbMs = nowMs;
-                    continue;
-                }
-
-                if (n == 0)
-                {
-                    if ((nowMs - _lastHidPacketMs) >= HidSleepTimeoutMs)
-                    {
-                        CloseActiveHid();
-                        _profileRuntime.ReleaseAll();
-                        ZeroPad(false);
-                        if (_pad.IsPluggedIn) _pad.Disconnect();
-                        EnqueueToast("Controller Sleeping", "Virtual Xbox 360 gamepad removed", Color.FromArgb(110, 120, 136));
-                        PushStatusHeartbeat();
-                        lastHbMs = nowMs;
-                        continue;
-                    }
-                    _desktop.TickPulses(nowMs);
-                    if (_desktopActiveNow)
-                        _desktop.TickCoasting(nowSec, Settings, FireHaptic);
-                    else
-                    {
-                        string idleProfId = _autoMatchedProfileId ?? Settings.ActiveProfileId;
-                        _profileRuntime.TickIdle(Profiles.GetById(idleProfId), nowSec, nowMs, FireHaptic);
-                        if (_tapPulseTritonMask != 0 && nowMs >= _tapPulseUntilMs)
-                        {
-                            uint endedMask = _tapPulseTritonMask;
-                            _tapPulseTritonMask = 0;
-                            // Push one release tick so a replayed tap releases keyboard/X360 cleanly even during idle frames
-                            TritonState relSt = _lastRawState;
-                            relSt.Buttons &= ~endedMask;
-                            ushort rBtns; byte rLt, rRt; short rLx, rLy, rRx, rRy;
-                            _profileRuntime.Process(Profiles.GetById(idleProfId), ref relSt, _prevRawBtns, nowSec, nowMs, endedMask, FireHaptic, OnProfileActionSetChanged, out rBtns, out rLt, out rRt, out rLx, out rLy, out rRx, out rRy);
-                            ZeroPad(false);
-                        }
-                    }
-                    if (nowMs - lastHbMs >= StatusHeartbeatMs) { PushStatusHeartbeat(); lastHbMs = nowMs; }
-                    continue;
-                }
-
-                TritonState st;
-                byte batt;
-                if (!TritonHidDevice.ParsePacket(buf, n, out st, out batt))
-                {
-                    if (batt <= 100)
-                    {
-                        _batteryPct = batt;
-                        _lastHidPacketMs = nowMs;
-                    }
-                    continue;
-                }
-                _lastHidPacketMs = nowMs;
-
-                lock (_stateLock)
-                {
-                    _lastRawState = st;
-                    _hasRawState = true;
-                    _hidCountWindow++;
-                    if (_hasLastSeq)
-                    {
-                        int diff = (st.Seq - _lastSeq) & 0xFF;
-                        if (diff > 1 && diff < 64) _seqGaps += (diff - 1);
-                    }
-                    _lastSeq = st.Seq;
-                    _hasLastSeq = true;
-                }
-
-                if (_testIsolate)
-                {
-                    if (_desktopActiveNow)
-                    {
-                        _desktop.ReleaseAll();
-                        _desktopActiveNow = false;
-                    }
-                    ZeroPad(false);
-                    _prevRawBtns = st.Buttons;
-                    _switchDown = false;
-                    _switchFired = false;
-                    _suppressMask = 0;
-                    _tapPulseTritonMask = 0;
-                    _tapPulseUntilMs = 0;
-                    PushState(ref st);
-                    lastHbMs = nowMs;
-                    continue;
-                }
-
-                bool clientConnected;
-                bool appFocused;
-                lock (_subLock)
-                {
-                    clientConnected = _subEp != null && (nowMs - _lastSubMs) <= GremlinTimeoutMs;
-                    appFocused = clientConnected && ((_subFlags & Protocol.SubFlagAppFocused) != 0);
-                }
-
-                uint prevBtns = _prevRawBtns;
-                _prevRawBtns = st.Buttons;
-
-                bool useDesktop = (!appFocused) && Settings.StandaloneDesktop;
-                if (useDesktop != _desktopActiveNow)
-                {
-                    _desktopActiveNow = useDesktop;
-                    if (useDesktop) ZeroPad(false);
-                    else _desktop.ReleaseAll();
-                }
-
-                // Customizable Desktop <-> Controller switch when no game client is focused
-                uint suppressTritonMask = 0;
-                if (!appFocused)
-                {
-                    DesktopSwitchBinding swBind = Settings.DesktopSwitch;
-                    uint swMask = SwitchMeta.ButtonMask(swBind);
-                    if (swBind == DesktopSwitchBinding.Disabled || swMask == 0)
-                    {
-                        _switchDown = false;
-                        _switchFired = false;
-                        _suppressMask = 0;
-                    }
-                    else if (SwitchMeta.IsHold(swBind))
-                    {
-                        _suppressMask = 0;
-                        suppressTritonMask = swMask;
-                        bool bNow = (st.Buttons & swMask) != 0;
-                        bool bPrev = (prevBtns & swMask) != 0;
-                        if (bNow && !bPrev)
-                        {
-                            _switchDown = true;
-                            _switchDownMs = nowMs;
-                            _switchFired = false;
-                        }
-                        else if (bNow && _switchDown && !_switchFired && (nowMs - _switchDownMs) >= Settings.DesktopSwitchHoldMs)
-                        {
-                            _switchFired = true;
-                            FlipStandaloneMode(nowMs);
-                        }
-                        else if (!bNow && bPrev)
-                        {
-                            if (_switchDown && !_switchFired)
-                            {
-                                // Released early: replay clean tap through ProfileRuntime (Escape/Tab/Start/etc.)
-                                _tapPulseTritonMask = swMask;
-                                _tapPulseUntilMs = nowMs + 60;
-                            }
-                            _switchDown = false;
-                        }
-                    }
-                    else
-                    {
-                        _switchDown = false;
-                        _switchFired = false;
-                        bool cNow = (st.Buttons & swMask) == swMask;
-                        bool cPrev = (prevBtns & swMask) == swMask;
-                        if (cNow && !cPrev)
-                        {
-                            _suppressMask = swMask;
-                            FlipStandaloneMode(nowMs);
-                        }
-                        if (_suppressMask != 0)
-                        {
-                            if ((st.Buttons & _suppressMask) == 0)
-                                _suppressMask = 0;
-                            else
-                                suppressTritonMask = _suppressMask;
-                        }
-                    }
-                }
-                else
-                {
-                    _switchDown = false;
-                    _switchFired = false;
-                    _suppressMask = 0;
-                    _tapPulseTritonMask = 0;
-                    _tapPulseUntilMs = 0;
-                }
-
-                if (appFocused)
-                {
-                    _profileRuntime.ReleaseAll();
-                    ApplyStateToX360(ref st, readDoneTicks, nowMs, SwitchMeta.TritonMaskToXusb(suppressTritonMask));
-                }
-                else
-                {
-                    ControllerProfile effProf = Profiles.GetById(_autoMatchedProfileId ?? Settings.ActiveProfileId);
-                    if (_desktopActiveNow)
-                    {
-                        bool hasDesktopSet = false;
-                        for (int si = 0; si < effProf.ActionSets.Count; si++)
-                            if (string.Equals(effProf.ActionSets[si].Name, "Desktop", StringComparison.OrdinalIgnoreCase))
-                                hasDesktopSet = true;
-                        if (!hasDesktopSet) effProf = Profiles.GetDesktopProfile();
-                    }
-
-                    TritonState stForProfile = st;
-                    uint effSuppress = suppressTritonMask;
-                    if (_tapPulseTritonMask != 0 && nowMs < _tapPulseUntilMs)
-                    {
-                        stForProfile.Buttons = (st.Buttons & ~suppressTritonMask) | _tapPulseTritonMask;
-                        effSuppress = 0;
-                    }
-                    else if (_tapPulseTritonMask != 0 && nowMs >= _tapPulseUntilMs)
-                    {
-                        _tapPulseTritonMask = 0;
-                    }
-
-                    ushort pBtns; byte pLt, pRt; short pLx, pLy, pRx, pRy;
-                    _profileRuntime.Process(effProf, ref stForProfile, prevBtns, nowSec, nowMs, effSuppress, FireHaptic, OnProfileActionSetChanged, out pBtns, out pLt, out pRt, out pLx, out pLy, out pRx, out pRy);
-
-                    if (!_desktopActiveNow)
-                    {
-                        bool changed;
-                        bool nonZero = (pBtns != 0 || pLt != 0 || pRt != 0 || pLx != 0 || pLy != 0 || pRx != 0 || pRy != 0);
-                        lock (_stateLock)
-                        {
-                            changed = (pBtns != _outBtns || pLt != _outLt || pRt != _outRt || pLx != _outLx || pLy != _outLy || pRx != _outRx || pRy != _outRy);
-                            if (changed || (nonZero && (nowMs - _lastSubmitMs) >= KeepaliveMs))
-                            {
-                                _outBtns = pBtns; _outLt = pLt; _outRt = pRt;
-                                _outLx = pLx; _outLy = pLy; _outRx = pRx; _outRy = pRy;
-                                _lastSubmitMs = nowMs;
-                            }
-                            else
-                            {
-                                changed = false;
-                            }
-                        }
-                        if (changed && _pad.IsPluggedIn)
-                        {
-                            _pad.SubmitReport(pBtns, pLt, pRt, pLx, pLy, pRx, pRy);
-                            long doneTicks = Stopwatch.GetTimestamp();
-                            double us = (doneTicks - readDoneTicks) * 1000000.0 / Stopwatch.Frequency;
-                            if (us >= 0.0 && us < 500000.0) RecordLatencyUs(us);
-                        }
-                    }
-                }
-
-                // Forward full raw packet to subscribed Gremlin client (even on desktop so SC refocus works immediately)
-                PushState(ref st);
-                lastHbMs = nowMs;
             }
-
-            CloseActiveHid();
         }
 
-        private void UdpLoop()
+        private void HidSlotLoop(HidSlotWorker worker, ControllerSession sess)
+        {
+            TritonHidDevice dev = new TritonHidDevice(worker.Info);
+            if (!dev.Open())
+            {
+                dev.Dispose();
+                return;
+            }
+            lock (sess.HidOpLock) sess.HidDevice = dev;
+            bool isTriton = sess.Kind == ControllerKind.SteamController;
+            long lastMaintMs = 0;
+            bool prevYielded = _steamYielded;
+
+            try
+            {
+                if (isTriton && !_steamYielded)
+                {
+                    try { dev.SendMaintenance(true); } catch { }
+                    lastMaintMs = _sw.ElapsedMilliseconds;
+                }
+
+                while (_running && !worker.Stop)
+                {
+                    long nowMs = _sw.ElapsedMilliseconds;
+                    if (isTriton && prevYielded && !_steamYielded)
+                    {
+                        try { dev.SendMaintenance(true); } catch { }
+                        lastMaintMs = nowMs;
+                    }
+                    prevYielded = _steamYielded;
+
+                    if (isTriton && !_steamYielded && (nowMs - lastMaintMs) >= MaintIntervalMs)
+                    {
+                        try { dev.SendMaintenance(true); } catch { }
+                        lastMaintMs = nowMs;
+                    }
+
+                    byte[] buf;
+                    int n = dev.ReadPacket(100, out buf);
+                    if (n < 0)
+                        break; // device removed
+                    if (n == 0 || buf == null)
+                        continue;
+
+                    long readTicks = Stopwatch.GetTimestamp();
+                    nowMs = _sw.ElapsedMilliseconds;
+
+                    TritonState st;
+                    byte batt;
+                    bool parsed = isTriton
+                        ? TritonHidDevice.ParsePacket(buf, n, out st, out batt)
+                        : NeptuneHidParser.ParsePacket(buf, n, out st, out batt);
+
+                    if (batt != 255)
+                        lock (sess.StateLock) sess.BatteryPct = batt;
+
+                    if (parsed)
+                        ProcessSessionPacket(sess, ref st, readTicks, nowMs);
+                }
+            }
+            finally
+            {
+                lock (sess.HidOpLock) { sess.HidDevice = null; }
+                dev.Dispose();
+                sess.Runtime.ReleaseAll();
+                sess.Desktop.ReleaseAll();
+                sess.ZeroPad(true);
+                lock (sess.StateLock) sess.Connected = false;
+            }
+        }
+
+        private ControllerSession GetOrCreateRemoteDeckSession(uint remoteDeviceId, string hintName, IPEndPoint ep)
+        {
+            string devId = "deck_" + remoteDeviceId.ToString("x8");
+            lock (_sessionsLock)
+            {
+                if (string.IsNullOrEmpty(hintName))
+                    _knownDeckNames.TryGetValue(remoteDeviceId, out hintName);
+                else
+                    _knownDeckNames[remoteDeviceId] = hintName;
+
+                ControllerSession s;
+                if (_sessions.TryGetValue(devId, out s))
+                {
+                    lock (s.StateLock)
+                    {
+                        s.RemoteEndPoint = new IPEndPoint(ep.Address, ep.Port);
+                        s.EndpointInfo = ep.Address.ToString() + ":" + ep.Port;
+                        if (!string.IsNullOrEmpty(hintName))
+                            s.DisplayName = "Steam Deck — " + hintName;
+                    }
+                    return s;
+                }
+                string name = MakeUniqueDisplayNameLocked(ControllerKind.SteamDeck, hintName);
+                s = new ControllerSession(devId, ControllerKind.SteamDeck, DeviceTransport.RemoteUdp, name, ep.Address.ToString() + ":" + ep.Port, Protocol.PidNeptuneDeck);
+                s.RemoteDeviceId = remoteDeviceId;
+                s.RemoteEndPoint = new IPEndPoint(ep.Address, ep.Port);
+                _sessions[devId] = s;
+                return s;
+            }
+        }
+
+        private void RemoteDeckLoop()
         {
             IPEndPoint remote = new IPEndPoint(IPAddress.Any, 0);
             while (_running)
             {
+                if (!Settings.RemoteDeckEnabled)
+                {
+                    CloseRemoteDeckUdp();
+                    Thread.Sleep(250);
+                    continue;
+                }
+
+                if (_remoteDeckUdp == null)
+                {
+                    try
+                    {
+                        UdpClient u = new UdpClient(new IPEndPoint(IPAddress.Any, Protocol.DeckStreamPort));
+                        u.Client.ReceiveTimeout = 100;
+                        lock (_remoteSendLock) _remoteDeckUdp = u;
+                    }
+                    catch
+                    {
+                        Thread.Sleep(1000);
+                        continue;
+                    }
+                }
+
+                try
+                {
+                    byte[] data = _remoteDeckUdp.Receive(ref remote);
+                    if (data == null || data.Length < 4) continue;
+                    uint magic = BitConverter.ToUInt32(data, 0);
+                    long readTicks = Stopwatch.GetTimestamp();
+                    long nowMs = _sw.ElapsedMilliseconds;
+
+                    if (magic == Protocol.MagicDeckDiscover && data.Length >= 8)
+                    {
+                        uint nonce = BitConverter.ToUInt32(data, 4);
+                        uint devId = data.Length >= 12 ? BitConverter.ToUInt32(data, 8) : Protocol.Fnv1a32(remote.Address.GetAddressBytes());
+                        if (devId == 0) devId = 1;
+                        string hintName = "";
+                        if (data.Length >= 44)
+                            hintName = Encoding.UTF8.GetString(data, 12, 32).TrimEnd('\0').Trim();
+                        if (!string.IsNullOrEmpty(hintName))
+                        {
+                            lock (_sessionsLock)
+                            {
+                                _knownDeckNames[devId] = hintName;
+                                ControllerSession existing;
+                                if (_sessions.TryGetValue("deck_" + devId.ToString("x8"), out existing))
+                                    lock (existing.StateLock) { existing.DisplayName = "Steam Deck — " + hintName; }
+                            }
+                        }
+
+                        ControllerSession sess = GetSessionById("deck_" + devId.ToString("x8"));
+                        bool vigemPlugged = sess != null && sess.Pad.IsPluggedIn;
+                        byte vigemSerial = sess != null ? (byte)sess.Pad.Serial : (byte)0;
+                        byte replyFlags = 0;
+                        if (!string.IsNullOrEmpty(Settings.RemoteDeckPin)) replyFlags |= 0x01;
+                        bool extSup = (sess != null && sess.VigemSuppressedByExternal) ||
+                                      Settings.RemoteDeckViGEmMode == RemoteViGEmMode.Never ||
+                                      (Settings.RemoteDeckViGEmMode == RemoteViGEmMode.Auto && _externalX360Detected);
+                        if (extSup) replyFlags |= 0x02;
+
+                        byte[] reply = new byte[44];
+                        Buffer.BlockCopy(BitConverter.GetBytes(Protocol.MagicDeckDiscoverReply), 0, reply, 0, 4);
+                        Buffer.BlockCopy(BitConverter.GetBytes(nonce), 0, reply, 4, 4);
+                        reply[8] = vigemPlugged ? (byte)1 : (byte)0;
+                        reply[9] = vigemSerial;
+                        reply[10] = replyFlags;
+                        reply[11] = 1; // protocol_ver = 1
+                        byte[] hostBytes = Encoding.UTF8.GetBytes(Environment.MachineName ?? "PC");
+                        Buffer.BlockCopy(hostBytes, 0, reply, 12, Math.Min(32, hostBytes.Length));
+                        lock (_remoteSendLock) { _remoteDeckUdp.Send(reply, reply.Length, remote); }
+                    }
+                    else if (magic == Protocol.MagicDeckFrame && data.Length >= 56)
+                    {
+                        ushort expectedPin = Protocol.PinHash16(Settings.RemoteDeckPin);
+                        if (expectedPin != 0)
+                        {
+                            ushort gotPin = BitConverter.ToUInt16(data, 52);
+                            if (gotPin != expectedPin) continue;
+                        }
+
+                        uint devId = data.Length >= 60 ? BitConverter.ToUInt32(data, 56) : Protocol.Fnv1a32(remote.Address.GetAddressBytes());
+                        if (devId == 0) devId = 1;
+                        ControllerSession sess = GetOrCreateRemoteDeckSession(devId, null, remote);
+
+                        byte flags = data[4];
+                        byte rid = data[5];
+                        byte seq = data[6];
+                        byte batt = data[7];
+                        lock (sess.StateLock)
+                        {
+                            if (batt != 255) sess.BatteryPct = batt;
+                            sess.ExternalFlagFromRemote = (flags & Protocol.FlagExternalXInputActive) != 0;
+                        }
+
+                        TritonState st = new TritonState();
+                        st.ReportId = rid;
+                        st.Seq = seq;
+                        st.Buttons = BitConverter.ToUInt32(data, 8);
+                        st.TrigL = BitConverter.ToInt16(data, 12);
+                        st.TrigR = BitConverter.ToInt16(data, 14);
+                        st.Lsx = BitConverter.ToInt16(data, 16);
+                        st.Lsy = BitConverter.ToInt16(data, 18);
+                        st.Rsx = BitConverter.ToInt16(data, 20);
+                        st.Rsy = BitConverter.ToInt16(data, 22);
+                        st.Lpx = BitConverter.ToInt16(data, 24);
+                        st.Lpy = BitConverter.ToInt16(data, 26);
+                        st.Lpp = BitConverter.ToUInt16(data, 28);
+                        st.Rpx = BitConverter.ToInt16(data, 30);
+                        st.Rpy = BitConverter.ToInt16(data, 32);
+                        st.Rpp = BitConverter.ToUInt16(data, 34);
+                        st.ImuTs = BitConverter.ToUInt32(data, 36);
+                        st.Ax = BitConverter.ToInt16(data, 40);
+                        st.Ay = BitConverter.ToInt16(data, 42);
+                        st.Az = BitConverter.ToInt16(data, 44);
+                        st.Gx = BitConverter.ToInt16(data, 46);
+                        st.Gy = BitConverter.ToInt16(data, 48);
+                        st.Gz = BitConverter.ToInt16(data, 50);
+
+                        ProcessSessionPacket(sess, ref st, readTicks, nowMs);
+                    }
+                    else if (magic == Protocol.MagicDeckBye && data.Length >= 8)
+                    {
+                        uint devId;
+                        ushort gotPin;
+                        if (data.Length >= 12)
+                        {
+                            devId = BitConverter.ToUInt32(data, 4);
+                            gotPin = BitConverter.ToUInt16(data, 8);
+                        }
+                        else
+                        {
+                            devId = Protocol.Fnv1a32(remote.Address.GetAddressBytes());
+                            gotPin = BitConverter.ToUInt16(data, 4);
+                        }
+                        ushort expectedPin = Protocol.PinHash16(Settings.RemoteDeckPin);
+                        if (expectedPin != 0 && gotPin != expectedPin) continue;
+
+                        string key = "deck_" + devId.ToString("x8");
+                        ControllerSession gone = null;
+                        lock (_sessionsLock)
+                        {
+                            if (_sessions.TryGetValue(key, out gone))
+                                _sessions.Remove(key);
+                        }
+                        if (gone != null)
+                        {
+                            EnqueueToast(gone.DisplayName + " Disconnected", "Virtual controller removed", Color.FromArgb(148, 163, 184));
+                            gone.Dispose();
+                        }
+                    }
+                }
+                catch (SocketException ex)
+                {
+                    if (ex.SocketErrorCode != SocketError.TimedOut)
+                        Thread.Sleep(5);
+                }
+                catch
+                {
+                    if (!_running) break;
+                    Thread.Sleep(10);
+                }
+            }
+            CloseRemoteDeckUdp();
+        }
+
+        private void CloseRemoteDeckUdp()
+        {
+            lock (_remoteSendLock)
+            {
+                try { if (_remoteDeckUdp != null) _remoteDeckUdp.Close(); } catch { }
+                _remoteDeckUdp = null;
+            }
+        }
+
+        private void ConsumerUdpLoop(ConsumerBus bus)
+        {
+            IPEndPoint remote = new IPEndPoint(IPAddress.Any, 0);
+            while (_running && bus.Udp != null)
+            {
                 long nowMs = _sw.ElapsedMilliseconds;
                 try
                 {
-                    byte[] data = _udp.Receive(ref remote);
+                    byte[] data = bus.Udp.Receive(ref remote);
                     nowMs = _sw.ElapsedMilliseconds;
                     if (data == null || data.Length < 4) continue;
                     uint magic = BitConverter.ToUInt32(data, 0);
+
+                    ControllerSession targetSess = (bus == _deckBus) ? GetActiveDeckSession() : GetPrimarySession(true);
 
                     if (magic == Protocol.MagicPing && data.Length == 4)
                     {
                         byte[] reply = new byte[8];
                         Buffer.BlockCopy(BitConverter.GetBytes(Protocol.MagicLegacy), 0, reply, 0, 4);
-                        reply[4] = (byte)_pad.Serial;
-                        reply[5] = CurrentFlags(false);
+                        reply[4] = (targetSess != null) ? (byte)targetSess.Pad.Serial : (byte)0;
+                        reply[5] = FlagsForSession(targetSess, false);
                         reply[6] = 0; reply[7] = 0;
-                        _udp.Send(reply, reply.Length, remote);
+                        bus.Udp.Send(reply, reply.Length, remote);
                     }
                     else if (magic == Protocol.MagicGate && data.Length == 12)
                     {
                         ushort subFlags = BitConverter.ToUInt16(data, 4);
                         byte gMode = data[7];
                         ushort seq = BitConverter.ToUInt16(data, 8);
-                        lock (_subLock)
+                        lock (bus.SubLock)
                         {
-                            _subEp = new IPEndPoint(remote.Address, remote.Port);
-                            _lastSubMs = nowMs;
-                            _subFlags = subFlags;
-                            _gremlinMode = gMode;
-                            _lastClientSeq = seq;
+                            bus.SubEp = new IPEndPoint(remote.Address, remote.Port);
+                            bus.LastSubMs = nowMs;
+                            bus.SubFlags = subFlags;
+                            bus.GremlinMode = gMode;
+                            bus.LastClientSeq = seq;
                         }
                     }
                     else if (magic == Protocol.MagicHaptic && data.Length == 8)
                     {
-                        byte side = data[4];
-                        byte cmd = data[5];
-                        byte gainU8 = data[6];
-                        if (!_steamYielded)
-                        {
-                            lock (_hidOpLock)
-                            {
-                                if (_activeHid != null)
-                                    _activeHid.SendHapticClick(side, cmd, gainU8);
-                            }
-                        }
+                        if (targetSess != null)
+                            SendRawHapticToSession(targetSess, data[4], data[5], data[6]);
                     }
                     else if (magic == Protocol.MagicUnsub && data.Length == 4)
                     {
-                        lock (_subLock)
+                        lock (bus.SubLock)
                         {
-                            _subEp = null;
-                            _lastSubMs = -10000;
-                            _subFlags = 0;
-                            _gremlinMode = 4;
+                            bus.SubEp = null;
+                            bus.LastSubMs = -10000;
+                            bus.SubFlags = 0;
+                            bus.GremlinMode = 4;
                         }
                     }
-                    else if (magic == Protocol.MagicLegacy && data.Length == 12)
+                    else if (bus == _primaryBus && magic == Protocol.MagicLegacy && data.Length == 12)
                     {
-                        if (!_hidConnected && !_steamYielded && _pad.IsPluggedIn)
+                        if (targetSess != null && !targetSess.Connected && !_steamYielded && targetSess.Pad.IsPluggedIn)
                         {
                             short lx = BitConverter.ToInt16(data, 4);
                             short ly = BitConverter.ToInt16(data, 6);
@@ -2844,12 +3362,12 @@ namespace SCXInputBridge
                             short ry = BitConverter.ToInt16(data, 10);
                             _lastLegacyMs = nowMs;
                             _legacyNonZero = (lx != 0 || ly != 0 || rx != 0 || ry != 0);
-                            lock (_stateLock)
+                            lock (targetSess.StateLock)
                             {
-                                _outBtns = 0; _outLt = 0; _outRt = 0;
-                                _outLx = lx; _outLy = ly; _outRx = rx; _outRy = ry;
+                                targetSess.OutBtns = 0; targetSess.OutLt = 0; targetSess.OutRt = 0;
+                                targetSess.OutLx = lx; targetSess.OutLy = ly; targetSess.OutRx = rx; targetSess.OutRy = ry;
                             }
-                            _pad.SubmitReport(0, 0, 0, lx, ly, rx, ry);
+                            targetSess.Pad.SubmitReport(0, 0, 0, lx, ly, rx, ry);
                         }
                     }
                 }
@@ -2864,23 +3382,182 @@ namespace SCXInputBridge
                     Thread.Sleep(5);
                 }
 
-                if (!_hidConnected && _legacyNonZero && (nowMs - _lastLegacyMs) >= WatchdogMs)
+                if (bus == _primaryBus && _legacyNonZero && (nowMs - _lastLegacyMs) >= WatchdogMs)
                 {
                     _legacyNonZero = false;
-                    ZeroPad(true);
+                    ControllerSession p = GetPrimarySession(true);
+                    if (p != null && !p.Connected) p.ZeroPad(true);
                 }
+            }
+        }
+
+        private void WatcherLoop()
+        {
+            bool prevYielded = _steamYielded;
+            long lastExtDetectMs = -10000;
+            long lastHeartbeatMs = 0;
+
+            while (_running)
+            {
+                long nowMs = _sw.ElapsedMilliseconds;
+                bool steamUp = false;
+                try
+                {
+                    Process[] ps = Process.GetProcessesByName("steam");
+                    steamUp = ps != null && ps.Length > 0;
+                }
+                catch { }
+                _steamRunning = steamUp;
+                bool yieldNow = steamUp && Settings.YieldToSteam;
+                _steamYielded = yieldNow;
+
+                // External virtual Xbox 360 detection (Sunshine / Apollo / Parsec / Steam Remote Play)
+                if ((nowMs - lastExtDetectMs) >= ExternalDetectIntervalMs)
+                {
+                    lastExtDetectMs = nowMs;
+                    int our028e = 0;
+                    lock (_sessionsLock)
+                    {
+                        foreach (KeyValuePair<string, ControllerSession> kv in _sessions)
+                        {
+                            if (kv.Value.Pad.IsPluggedIn && kv.Value.Pad.ProductId == ViGEmX360.PidSteamController)
+                                our028e++;
+                        }
+                    }
+                    _externalX360Detected = ExternalX360Detector.IsExternalVirtualX360Present(our028e);
+                }
+
+                // Foreground app name once per tick
+                string fgExe = Settings.AutoSwitchProfiles ? Native.GetForegroundProcessExeName() : "";
+
+                // Snapshot sessions to inspect outside _sessionsLock
+                List<ControllerSession> list;
+                List<ControllerSession> removeRemote = new List<ControllerSession>();
+                lock (_sessionsLock)
+                {
+                    list = new List<ControllerSession>(_sessions.Values);
+                }
+
+                for (int i = 0; i < list.Count; i++)
+                {
+                    ControllerSession sess = list[i];
+                    sess.UpdateRate(nowMs);
+
+                    // Steam yield applies ONLY to local HID controllers, never remote UDP Steam Decks
+                    if (yieldNow != prevYielded && sess.Transport != DeviceTransport.RemoteUdp)
+                    {
+                        if (yieldNow)
+                        {
+                            sess.Runtime.ReleaseAll();
+                            sess.Desktop.ReleaseAll();
+                            sess.ZeroPad(true);
+                        }
+                    }
+
+                    // Double-pulse haptic for Desktop mode switch confirmation
+                    long secondAt;
+                    lock (sess.StateLock) secondAt = sess.SecondFlipHapticAtMs;
+                    if (secondAt > 0 && nowMs >= secondAt)
+                    {
+                        lock (sess.StateLock) sess.SecondFlipHapticAtMs = 0;
+                        FireSessionHaptic(sess, new HapticEvent { Fire = true, Side = Protocol.HapticSideBoth, Cmd = Protocol.HapticCmdClick, GainDb = 0 });
+                    }
+
+                    // Tick idle coasting & tap-replay cleanup
+                    if (sess.Connected)
+                    {
+                        ControllerProfile idleProf = Profiles.GetById(sess.AutoMatchedProfileId ?? Settings.GetProfileForDevice(sess.DeviceId, sess.ControllerType));
+                        sess.Runtime.TickIdle(idleProf, nowMs / 1000.0, nowMs, hap => FireSessionHaptic(sess, hap));
+                    }
+
+                    // 2000 ms silence timeout -> depopulate ViGEm controller
+                    bool timedOut;
+                    lock (sess.StateLock)
+                    {
+                        timedOut = sess.Connected && (nowMs - sess.LastPacketMs) >= ControllerSession.SleepTimeoutMs;
+                    }
+                    if (timedOut)
+                    {
+                        sess.Runtime.ReleaseAll();
+                        sess.Desktop.ReleaseAll();
+                        sess.ZeroPad(true);
+                        lock (sess.StateLock)
+                        {
+                            sess.Connected = false;
+                            sess.StandaloneDesktop = false;
+                            sess.DesktopActiveNow = false;
+                        }
+                        if (sess.Transport == DeviceTransport.RemoteUdp)
+                            removeRemote.Add(sess);
+                    }
+
+                    // Per-app profile auto-switching (tracks foreground app even while sleeping so wake starts on the right profile)
+                    if (Settings.AutoSwitchProfiles)
+                    {
+                        ControllerProfile match = Profiles.FindByAppExe(fgExe, sess.ControllerType);
+                        string nextAuto = match != null ? match.Id : null;
+                        string prevAuto;
+                        bool isConn;
+                        lock (sess.StateLock)
+                        {
+                            prevAuto = sess.AutoMatchedProfileId;
+                            isConn = sess.Connected;
+                            sess.AutoMatchedProfileId = nextAuto;
+                        }
+                        if (!string.Equals(nextAuto, prevAuto, StringComparison.OrdinalIgnoreCase) && isConn)
+                        {
+                            ControllerProfile nowP = Profiles.GetById(nextAuto ?? Settings.GetProfileForDevice(sess.DeviceId, sess.ControllerType));
+                            EnqueueToast(sess.DisplayName + ": " + nowP.Name, match != null ? ("Auto-switched for " + fgExe) : "Restored default profile", Color.FromArgb(56, 189, 248));
+                        }
+                    }
+                    else
+                    {
+                        lock (sess.StateLock) sess.AutoMatchedProfileId = null;
+                    }
+                }
+
+                for (int i = 0; i < removeRemote.Count; i++)
+                {
+                    ControllerSession gone = removeRemote[i];
+                    lock (_sessionsLock) _sessions.Remove(gone.DeviceId);
+                    gone.Dispose();
+                }
+
+                if ((nowMs - lastHeartbeatMs) >= StatusHeartbeatMs)
+                {
+                    lastHeartbeatMs = nowMs;
+                    PushHeartbeatToBus(_primaryBus, GetPrimarySession(false));
+                    PushHeartbeatToBus(_deckBus, GetActiveDeckSession());
+                }
+
+                RefreshRateMetrics(nowMs);
+                prevYielded = yieldNow;
+                Thread.Sleep(50);
             }
         }
 
         public void Dispose()
         {
             _running = false;
-            try { if (_udp != null) _udp.Close(); } catch { }
-            if (_hidThread != null && _hidThread.IsAlive) _hidThread.Join(1200);
-            if (_udpThread != null && _udpThread.IsAlive) _udpThread.Join(600);
+            CloseRemoteDeckUdp();
+            try { if (_primaryBus.Udp != null) _primaryBus.Udp.Close(); } catch { }
+            try { if (_deckBus.Udp != null) _deckBus.Udp.Close(); } catch { }
+
+            if (_hidMgrThread != null && _hidMgrThread.IsAlive) _hidMgrThread.Join(800);
+            if (_remoteDeckThread != null && _remoteDeckThread.IsAlive) _remoteDeckThread.Join(600);
             if (_watchThread != null && _watchThread.IsAlive) _watchThread.Join(600);
-            CloseActiveHid();
-            _pad.Dispose();
+            if (_primaryBus.Thread != null && _primaryBus.Thread.IsAlive) _primaryBus.Thread.Join(500);
+            if (_deckBus.Thread != null && _deckBus.Thread.IsAlive) _deckBus.Thread.Join(500);
+
+            List<ControllerSession> all;
+            lock (_sessionsLock)
+            {
+                all = new List<ControllerSession>(_sessions.Values);
+                _sessions.Clear();
+                _hidWorkers.Clear();
+            }
+            for (int i = 0; i < all.Count; i++)
+                all[i].Dispose();
         }
     }
 
@@ -2899,10 +3576,20 @@ namespace SCXInputBridge
         private readonly System.Windows.Forms.Timer _timer;
         private readonly System.Windows.Forms.Timer _burstTimer;
         private readonly CheckBox _chkIsolate;
+        private readonly ComboBox _cmbDevice;
         private readonly TestCanvas _canvas;
+        private string _selectedDeviceId = "";
+        private string _lastDeviceListSig = "";
+        private bool _updatingDevList = false;
 
         private TritonState _curState;
         private bool _hasState;
+        private string _curDeviceLabel = "";
+        private int _curHz = 0;
+        private int _curBattery = 255;
+        private bool _curVigem = false;
+        private uint _curSerial = 0;
+        private bool _curSuppressed = false;
         private uint _testedBtns;
         private bool _tLsMove, _tRsMove, _tLtAnalog, _tRtAnalog, _tLpMove, _tRpMove, _tLpForce, _tRpForce, _tImu;
 
@@ -2945,41 +3632,58 @@ namespace SCXInputBridge
 
             _chkIsolate = new CheckBox
             {
-                Text = "Isolate inputs while testing (recommended)",
+                Text = "Isolate inputs",
                 Checked = true,
                 Location = new Point(14, 10),
-                Size = new Size(280, 22),
+                Size = new Size(108, 22),
                 ForeColor = TextCol,
-                Font = new Font("Segoe UI", 8.8f)
+                Font = new Font("Segoe UI", 8.5f)
             };
             _chkIsolate.CheckedChanged += (s, e) => { if (Visible) _engine.SetTestIsolate(_chkIsolate.Checked); };
             Controls.Add(_chkIsolate);
 
-            Button btnReset = MakeTopBtn("Reset Checklist", 304, 108);
+            _cmbDevice = new ComboBox
+            {
+                Location = new Point(126, 9),
+                Size = new Size(192, 23),
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                BackColor = CardCol,
+                ForeColor = TextCol,
+                Font = new Font("Segoe UI", 8.2f)
+            };
+            _cmbDevice.SelectedIndexChanged += (s, e) =>
+            {
+                if (_updatingDevList) return;
+                DevComboItem it = _cmbDevice.SelectedItem as DevComboItem;
+                if (it != null) { _selectedDeviceId = it.DeviceId; ResetChecklist(); }
+            };
+            Controls.Add(_cmbDevice);
+
+            Button btnReset = MakeTopBtn("Reset", 324, 58);
             btnReset.Click += (s, e) => ResetChecklist();
             Controls.Add(btnReset);
 
             Controls.Add(new Label
             {
                 Text = "Haptics:",
-                Location = new Point(428, 12),
+                Location = new Point(392, 12),
                 Size = new Size(52, 18),
                 ForeColor = DimCol,
                 Font = new Font("Segoe UI", 8.5f)
             });
 
-            Button bLt = MakeTopBtn("L Tick", 482, 62);
-            Button bLc = MakeTopBtn("L Click", 550, 64);
-            Button bRt = MakeTopBtn("R Tick", 620, 62);
-            Button bRc = MakeTopBtn("R Click", 688, 64);
-            Button bBb = MakeTopBtn("Both Burst", 758, 88);
-            bLt.Click += (s, e) => _engine.TriggerTestHaptic(Protocol.HapticSideLeft, Protocol.HapticCmdTick, -8);
-            bLc.Click += (s, e) => _engine.TriggerTestHaptic(Protocol.HapticSideLeft, Protocol.HapticCmdClick, -6);
-            bRt.Click += (s, e) => _engine.TriggerTestHaptic(Protocol.HapticSideRight, Protocol.HapticCmdTick, -8);
-            bRc.Click += (s, e) => _engine.TriggerTestHaptic(Protocol.HapticSideRight, Protocol.HapticCmdClick, -6);
+            Button bLt = MakeTopBtn("L Tick", 446, 62);
+            Button bLc = MakeTopBtn("L Click", 514, 64);
+            Button bRt = MakeTopBtn("R Tick", 584, 62);
+            Button bRc = MakeTopBtn("R Click", 652, 64);
+            Button bBb = MakeTopBtn("Both Burst", 722, 88);
+            bLt.Click += (s, e) => _engine.TriggerTestHaptic(Protocol.HapticSideLeft, Protocol.HapticCmdTick, -8, _selectedDeviceId);
+            bLc.Click += (s, e) => _engine.TriggerTestHaptic(Protocol.HapticSideLeft, Protocol.HapticCmdClick, -6, _selectedDeviceId);
+            bRt.Click += (s, e) => _engine.TriggerTestHaptic(Protocol.HapticSideRight, Protocol.HapticCmdTick, -8, _selectedDeviceId);
+            bRc.Click += (s, e) => _engine.TriggerTestHaptic(Protocol.HapticSideRight, Protocol.HapticCmdClick, -6, _selectedDeviceId);
             bBb.Click += (s, e) =>
             {
-                _engine.TriggerTestHaptic(Protocol.HapticSideBoth, Protocol.HapticCmdClick, -6);
+                _engine.TriggerTestHaptic(Protocol.HapticSideBoth, Protocol.HapticCmdClick, -6, _selectedDeviceId);
                 _burstTimer.Stop();
                 _burstTimer.Start();
             };
@@ -2998,7 +3702,7 @@ namespace SCXInputBridge
             _burstTimer.Tick += (s, e) =>
             {
                 _burstTimer.Stop();
-                _engine.TriggerTestHaptic(Protocol.HapticSideBoth, Protocol.HapticCmdClick, -6);
+                _engine.TriggerTestHaptic(Protocol.HapticSideBoth, Protocol.HapticCmdClick, -6, _selectedDeviceId);
             };
 
             _timer = new System.Windows.Forms.Timer { Interval = 16 };
@@ -3043,10 +3747,74 @@ namespace SCXInputBridge
             _canvas.Invalidate();
         }
 
+        private sealed class DevComboItem
+        {
+            public string DeviceId;
+            public string Label;
+            public override string ToString() { return Label; }
+        }
+
+        public void SelectDevice(string deviceId)
+        {
+            _selectedDeviceId = deviceId ?? "";
+            RefreshDeviceList();
+            ResetChecklist();
+        }
+
+        private void RefreshDeviceList()
+        {
+            ControllerSessionSnapshot[] devs = _engine.GetDeviceSnapshots();
+            StringBuilder sig = new StringBuilder();
+            for (int i = 0; i < devs.Length; i++)
+                sig.Append(devs[i].DeviceId).Append('|').Append(devs[i].DisplayName).Append('|').Append(devs[i].Connected ? '1' : '0').Append(';');
+            string curSig = sig.ToString();
+            if (curSig == _lastDeviceListSig) return;
+            _lastDeviceListSig = curSig;
+            _updatingDevList = true;
+            try
+            {
+                _cmbDevice.Items.Clear();
+                int selIdx = -1;
+                for (int i = 0; i < devs.Length; i++)
+                {
+                    string lbl = devs[i].DisplayName + (devs[i].Connected ? "" : " (Sleeping)");
+                    _cmbDevice.Items.Add(new DevComboItem { DeviceId = devs[i].DeviceId, Label = lbl });
+                    if (string.Equals(devs[i].DeviceId, _selectedDeviceId, StringComparison.OrdinalIgnoreCase))
+                        selIdx = i;
+                }
+                if (_cmbDevice.Items.Count > 0)
+                {
+                    if (selIdx < 0) selIdx = 0;
+                    _cmbDevice.SelectedIndex = selIdx;
+                    _selectedDeviceId = ((DevComboItem)_cmbDevice.Items[selIdx]).DeviceId;
+                }
+                else
+                {
+                    _selectedDeviceId = "";
+                }
+            }
+            finally { _updatingDevList = false; }
+        }
+
         private void PollAndInvalidate()
         {
+            RefreshDeviceList();
             TritonState st;
-            _hasState = _engine.TryGetRawState(out st);
+            ushort pid;
+            byte batt;
+            bool vigem;
+            uint serial;
+            string dName;
+            int hz;
+            bool sup;
+            _hasState = _engine.TryGetLiveState(_selectedDeviceId, out st, out pid, out batt, out vigem, out serial, out dName, out hz, out sup);
+            _curDeviceLabel = dName;
+            _curHz = hz;
+            _curBattery = batt;
+            _curVigem = vigem;
+            _curSerial = serial;
+            _curSuppressed = sup;
+            Text = "Hardware Tester — " + dName + (sup ? " (Augmented UDP)" : "");
             if (_hasState)
             {
                 _curState = st;
@@ -3267,6 +4035,12 @@ namespace SCXInputBridge
             g.Clear(BgCol);
 
             StatsSnapshot stats = _engine.GetStats();
+            stats.BatteryPct = _curBattery;
+            stats.HidHz = _curHz;
+            stats.VigemPlugged = _curVigem;
+            stats.VigemSerial = _curSerial;
+            if (!string.IsNullOrEmpty(_curDeviceLabel))
+                stats.ActiveProfileName = _curDeviceLabel + (_curSuppressed ? " (UDP Only)" : "");
 
             // Left / Center / Right cards
             DrawCard(g, new RectangleF(4, 4, 272, 488), "LEFT SIDE");
@@ -3709,27 +4483,45 @@ namespace SCXInputBridge
             StyleToggle(_btnGamepad, !s.StandaloneDesktop, Color.FromArgb(32, 130, 74));
 
             string batt = (s.BatteryPct >= 1 && s.BatteryPct <= 100) ? (s.BatteryPct + "%") : "--";
-            _lblConn.Text = s.HidConnected
-                ? string.Format("HID:     {0}  |  Batt: {1}  |  Active: {2}", Protocol.PidLabel(s.HidPid), batt, s.DesktopActiveNow ? "Desktop" : "X360")
-                : "HID:     Searching / Sleeping";
+            ControllerSessionSnapshot[] devs = _engine.GetDeviceSnapshots();
+            StringBuilder connSb = new StringBuilder();
+            if (devs.Length == 0) connSb.Append("Devices: Searching / Sleeping");
+            else
+            {
+                for (int i = 0; i < devs.Length; i++)
+                {
+                    if (i > 0) connSb.Append("  |  ");
+                    ControllerSessionSnapshot d = devs[i];
+                    string db = (d.BatteryPct >= 1 && d.BatteryPct <= 100) ? (d.BatteryPct + "%") : "--";
+                    connSb.Append(string.Format("{0} [{1}, {2}, {3}Hz]", d.DisplayName, d.TransportLabel, db, d.HidHz));
+                }
+            }
+            _lblConn.Text = connSb.ToString();
 
-            _lblVigem.Text = s.VigemPlugged
-                ? string.Format("ViGEm:   Steam Controller (Xinput) (Slot #{0})", s.VigemSerial)
-                : (s.SteamYielded ? "ViGEm:   Unplugged (Yielded to Steam)" : "ViGEm:   Unplugged (Controller Sleeping)");
+            _lblVigem.Text = s.DeckConnected
+                ? string.Format("ViGEm:   SC:{0} | Deck:{1}",
+                    s.VigemPlugged ? ("#" + s.VigemSerial) : "Off",
+                    s.DeckVigemSuppressed ? "UDP Only (Apollo/Sunshine)" : (s.DeckVigemPlugged ? ("#" + s.DeckVigemSerial) : "Off"))
+                : (s.VigemPlugged
+                    ? string.Format("ViGEm:   Steam Controller (Xinput) (Slot #{0})  [Batt: {1}]", s.VigemSerial, batt)
+                    : (s.SteamYielded ? "ViGEm:   Unplugged (Yielded to Steam)" : "ViGEm:   Unplugged (Controller Sleeping)"));
 
             _lblSteam.Text = s.SteamYielded
-                ? "Steam:   RUNNING — YIELDED TO STEAM"
+                ? "Steam:   RUNNING — YIELDED TO STEAM (local HID only)"
                 : (s.SteamRunning ? "Steam:   Running (yield disabled)" : "Steam:   Not running");
 
             _lblPerf.Text = string.Format(
-                "HID Rate: {0,4} Hz | UDP Push: {1,4} pkt/s | Gaps: {2}\r\n" +
-                "Latency:  avg {3:0.0} us | p95 {4:0.0} us | max {5:0.0} us",
-                s.HidHz, s.UdpPps, s.SeqGaps, s.LatAvgUs, s.LatP95Us, s.LatMaxUs);
+                "Primary:  {0,4} Hz | UDP: {1,4} pps | Deck: {2,4} Hz | Ext360: {3}\r\n" +
+                "Latency:  avg {4:0.0} us | p95 {5:0.0} us | max {6:0.0} us",
+                s.HidHz, s.UdpPps, s.DeckHz, s.ExternalX360Detected ? "YES" : "No", s.LatAvgUs, s.LatP95Us, s.LatMaxUs);
 
-            _lblGremlin.Text = s.GremlinConnected
-                ? string.Format("Client:  CONNECTED ({0})\r\nStatus:  {1}",
-                    Protocol.GremlinModeLabel(s.GremlinMode), s.AppFocused ? "Game focused (pure X360)" : ("Profile: " + s.ActiveProfileName))
-                : string.Format("Profile: {0} ({1})\r\nStatus:  Native X360 + UDP bus ready", s.ActiveProfileName, s.ActiveActionSetName);
+            _lblGremlin.Text = string.Format(
+                "Bus :41955: {0}  |  Deck Bus :41958: {1}  |  Remote :41957: {2}\r\n" +
+                "Profile:    {3} ({4})",
+                s.GremlinConnected ? (s.AppFocused ? "GAME FOCUSED" : "CONNECTED") : "Ready",
+                s.DeckGremlinConnected ? "CONNECTED" : "Ready",
+                s.RemoteDeckEnabled ? (s.DeckConnected ? "STREAMING" : "Listening") : "Disabled",
+                s.ActiveProfileName, s.ActiveActionSetName);
 
             _lblOut.Text = string.Format(
                 "X360: LS({0,6},{1,6}) RS({2,6},{3,6}) LT:{4,3} RT:{5,3} B:0x{6:X4}\r\n" +
@@ -3760,11 +4552,13 @@ namespace SCXInputBridge
         private readonly HardwareTesterForm _testerForm;
         private readonly WebUiServer _webServer;
         private readonly ModeToastForm _toastForm;
+        private readonly ToolStripMenuItem _subControllers;
         private readonly ToolStripMenuItem _subProfiles;
         private readonly ToolStripMenuItem _miAutoSwitch;
         private readonly System.Windows.Forms.Timer _iconTimer;
         private int _tickCount = 0;
         private string _lastIconKey = "";
+        private string _lastControllersSig = "";
         private Icon _currentIcon = null;
 
         public TrayAppContext(DriverEngine engine)
@@ -3852,9 +4646,11 @@ namespace SCXInputBridge
             miStats.Click += (s, e) => ShowStats();
             miExit.Click += (s, e) => ExitApp();
 
+            _subControllers = new ToolStripMenuItem("Controllers (0 Connected)");
             menu.Items.AddRange(new ToolStripItem[]
             {
                 _miStatus,
+                _subControllers,
                 new ToolStripSeparator(),
                 miConfig,
                 miImport,
@@ -3930,11 +4726,29 @@ namespace SCXInputBridge
             AppWindowLauncher.OpenConfigurator("");
         }
 
+        private void ShowConfigForDevice(string deviceId)
+        {
+            _webServer.RequestFocusDevice(deviceId);
+            AppWindowLauncher.OpenConfigurator("#device=" + Uri.EscapeDataString(deviceId ?? ""));
+        }
+
+        private void ShowConfigForType(string controllerType)
+        {
+            _webServer.RequestFocusType(controllerType);
+            AppWindowLauncher.OpenConfigurator("#type=" + Uri.EscapeDataString(controllerType ?? ControllerTypes.TypeSteamController));
+        }
+
         private void ShowTester()
         {
             if (!_testerForm.Visible) _testerForm.Show();
             _testerForm.BringToFront();
             _testerForm.Activate();
+        }
+
+        private void ShowTesterForDevice(string deviceId)
+        {
+            _testerForm.SelectDevice(deviceId);
+            ShowTester();
         }
 
         private void ShowStats()
@@ -4019,19 +4833,108 @@ namespace SCXInputBridge
         private void UpdateTray()
         {
             StatsSnapshot s = _engine.GetStats();
+            ControllerSessionSnapshot[] devs = _engine.GetDeviceSnapshots();
+            int connCount = 0;
+            StringBuilder devSig = new StringBuilder();
+            for (int i = 0; i < devs.Length; i++)
+            {
+                if (devs[i].Connected) connCount++;
+                devSig.Append(devs[i].DeviceId).Append('|').Append(devs[i].DisplayName).Append('|')
+                      .Append(devs[i].Connected ? '1' : '0').Append('|').Append(devs[i].BatteryPct).Append('|')
+                      .Append(devs[i].DesktopActiveNow ? 'D' : 'G').Append('|').Append(devs[i].VigemSerial).Append('|')
+                      .Append(devs[i].VigemSuppressedByExternal ? 'S' : 'V').Append('|').Append(devs[i].ActiveProfileId).Append(';');
+            }
+            _subControllers.Text = string.Format("Controllers ({0} Connected)", connCount);
+            string curDevSig = devSig.ToString();
+            if (curDevSig != _lastControllersSig)
+            {
+                _lastControllersSig = curDevSig;
+                _subControllers.DropDownItems.Clear();
+                bool anySc = false;
+                bool anyDeck = false;
+                for (int i = 0; i < devs.Length; i++)
+                {
+                    ControllerSessionSnapshot d = devs[i];
+                    if (d.Kind == ControllerKind.SteamController) anySc = true;
+                    if (d.Kind == ControllerKind.SteamDeck) anyDeck = true;
+                    string battTxt = (d.BatteryPct >= 1 && d.BatteryPct <= 100) ? (d.BatteryPct + "%") : "";
+                    string modeTxt = !d.Connected ? "Sleeping" : (d.VigemSuppressedByExternal ? "UDP Only" : (d.DesktopActiveNow ? "Desktop" : "X360"));
+                    string label = string.Format("{0}  [{1}{2} • {3}]",
+                        d.DisplayName,
+                        d.TransportLabel,
+                        string.IsNullOrEmpty(battTxt) ? "" : (" • " + battTxt),
+                        modeTxt);
+                    ToolStripMenuItem item = new ToolStripMenuItem(label);
+                    string capId = d.DeviceId;
+                    string capType = d.ControllerType;
+
+                    ToolStripMenuItem miCfgDev = new ToolStripMenuItem("Configure " + d.DisplayName + "...");
+                    miCfgDev.Font = new Font(miCfgDev.Font, FontStyle.Bold);
+                    miCfgDev.Click += (snd, ev) => ShowConfigForDevice(capId);
+                    item.DropDownItems.Add(miCfgDev);
+
+                    ToolStripMenuItem subDevProf = new ToolStripMenuItem("Active Profile");
+                    ControllerProfile[] typeProfs = _engine.Profiles.ListForType(capType);
+                    for (int pi = 0; pi < typeProfs.Length; pi++)
+                    {
+                        ControllerProfile tp = typeProfs[pi];
+                        ToolStripMenuItem pItem = new ToolStripMenuItem(tp.ToString());
+                        pItem.Checked = string.Equals(tp.Id, d.ActiveProfileId, StringComparison.OrdinalIgnoreCase);
+                        string capProfId = tp.Id;
+                        pItem.Click += (snd, ev) => { _engine.SelectDeviceProfile(capId, capType, capProfId); UpdateTray(); };
+                        subDevProf.DropDownItems.Add(pItem);
+                    }
+                    item.DropDownItems.Add(subDevProf);
+
+                    ToolStripMenuItem miModeGame = new ToolStripMenuItem("Mode: Controller (Xbox 360)") { Checked = !d.StandaloneDesktop };
+                    ToolStripMenuItem miModeDesk = new ToolStripMenuItem("Mode: Desktop") { Checked = d.StandaloneDesktop };
+                    miModeGame.Click += (snd, ev) => { _engine.SetDeviceStandaloneMode(capId, false, true); UpdateTray(); };
+                    miModeDesk.Click += (snd, ev) => { _engine.SetDeviceStandaloneMode(capId, true, true); UpdateTray(); };
+                    item.DropDownItems.Add(new ToolStripSeparator());
+                    item.DropDownItems.Add(miModeGame);
+                    item.DropDownItems.Add(miModeDesk);
+
+                    ToolStripMenuItem miTestDev = new ToolStripMenuItem("Hardware Tester...");
+                    miTestDev.Click += (snd, ev) => ShowTesterForDevice(capId);
+                    item.DropDownItems.Add(new ToolStripSeparator());
+                    item.DropDownItems.Add(miTestDev);
+
+                    _subControllers.DropDownItems.Add(item);
+                }
+
+                if (!anySc || !anyDeck)
+                {
+                    if (_subControllers.DropDownItems.Count > 0)
+                        _subControllers.DropDownItems.Add(new ToolStripSeparator());
+                    if (!anySc)
+                    {
+                        ToolStripMenuItem miSc = new ToolStripMenuItem("Configure Steam Controller Profiles...");
+                        miSc.Click += (snd, ev) => ShowConfigForType(ControllerTypes.TypeSteamController);
+                        _subControllers.DropDownItems.Add(miSc);
+                    }
+                    if (!anyDeck)
+                    {
+                        ToolStripMenuItem miDk = new ToolStripMenuItem("Configure Steam Deck Profiles...");
+                        miDk.Click += (snd, ev) => ShowConfigForType(ControllerTypes.TypeSteamDeck);
+                        _subControllers.DropDownItems.Add(miDk);
+                    }
+                }
+            }
+
             _miAutoSwitch.Checked = _engine.Settings.AutoSwitchProfiles;
             _subProfiles.DropDownItems.Clear();
             ControllerProfile[] profs = _engine.Profiles.ListAll();
             for (int i = 0; i < profs.Length; i++)
             {
                 ControllerProfile p = profs[i];
-                ToolStripMenuItem pi = new ToolStripMenuItem(p.ToString());
+                string tTag = p.ControllerType == ControllerTypes.TypeSteamDeck ? " [Deck]" : "";
+                ToolStripMenuItem pi = new ToolStripMenuItem(p.ToString() + tTag);
                 pi.Checked = string.Equals(p.Id, _engine.Settings.ActiveProfileId, StringComparison.OrdinalIgnoreCase);
                 string capId = p.Id;
+                string capType = p.ControllerType;
                 pi.Click += (snd, ev) =>
                 {
-                    _engine.Settings.SetActiveProfileId(capId);
-                    _engine.EnqueueToast("Profile: " + p.Name, "Switched active profile", Color.FromArgb(56, 189, 248));
+                    _engine.SelectDeviceProfile(null, capType, capId);
                     UpdateTray();
                 };
                 _subProfiles.DropDownItems.Add(pi);
@@ -4058,7 +4961,23 @@ namespace SCXInputBridge
             string key;
             Color color;
             string status;
-            if (s.SteamYielded)
+            if (s.ConnectedDeviceCount > 1)
+            {
+                key = "green";
+                color = Color.FromArgb(52, 211, 118);
+                status = (s.DeckConnected && s.HidConnected)
+                    ? string.Format("{0} Connected: SC + Deck", s.ConnectedDeviceCount)
+                    : string.Format("{0} Controllers Connected", s.ConnectedDeviceCount);
+            }
+            else if (s.DeckConnected && !s.SteamYielded)
+            {
+                key = "green";
+                color = Color.FromArgb(56, 189, 248);
+                status = s.DeckVigemSuppressed
+                    ? string.Format("Deck • Augmented UDP • {0} Hz", s.DeckHz)
+                    : string.Format("Deck (Xinput) • {0} Hz", s.DeckHz);
+            }
+            else if (s.SteamYielded)
             {
                 key = "amber";
                 color = Color.FromArgb(245, 166, 35);

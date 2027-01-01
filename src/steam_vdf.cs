@@ -319,6 +319,13 @@ namespace SCXInputBridge
 
         public static string FindSteamDesktopConfigPath()
         {
+            return FindSteamDesktopConfigPath(ControllerTypes.TypeSteamController);
+        }
+
+        public static string FindSteamDesktopConfigPath(string controllerType)
+        {
+            string norm = ControllerTypes.Normalize(controllerType);
+            bool isDeck = norm == ControllerTypes.TypeSteamDeck;
             string steamRoot = FindSteamRoot();
             if (string.IsNullOrEmpty(steamRoot)) return "";
             string cfgRoot = Path.Combine(steamRoot, @"steamapps\common\Steam Controller Configs");
@@ -327,10 +334,13 @@ namespace SCXInputBridge
                 try
                 {
                     string[] userDirs = Directory.GetDirectories(cfgRoot);
-                    for (int i = 0; i < userDirs.Length; i++)
+                    if (!isDeck)
                     {
-                        string triton = Path.Combine(userDirs[i], @"config\413080\controller_triton.vdf");
-                        if (File.Exists(triton)) return triton;
+                        for (int i = 0; i < userDirs.Length; i++)
+                        {
+                            string triton = Path.Combine(userDirs[i], @"config\413080\controller_triton.vdf");
+                            if (File.Exists(triton)) return triton;
+                        }
                     }
                     for (int i = 0; i < userDirs.Length; i++)
                     {
@@ -782,7 +792,9 @@ namespace SCXInputBridge
 
             ControllerProfile p = new ControllerProfile();
             p.Name = title.Trim() + " (Steam Import)";
-            p.Description = "Imported from " + Path.GetFileName(vdfPath) + " (" + cm.GetString("controller_type", "unknown") + ")";
+            string rawCtype = cm.GetString("controller_type", "unknown");
+            p.ControllerType = ControllerTypes.Normalize(rawCtype);
+            p.Description = "Imported from " + Path.GetFileName(vdfPath) + " (" + rawCtype + ")";
             p.ImportedSource = vdfPath;
             res.Profile = p;
 
