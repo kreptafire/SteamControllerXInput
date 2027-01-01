@@ -91,6 +91,14 @@ namespace SCXInputBridge
             _auxAxes[idx] = (short)signedVal;
         }
 
+        private void ResetAuxFrame()
+        {
+            for (int i = 0; i < 6; i++) _auxAxes[i] = 0;
+            _auxAxes[6] = short.MinValue; // Left Pad Force (Slider): 0% at rest
+            _auxAxes[7] = short.MinValue; // Right Pad Force (Dial): 0% at rest
+            _auxButtons = 0UL;
+        }
+
         private void SetAuxButton(int btn1Based)
         {
             if (btn1Based < 1 || btn1Based > 16) return;
@@ -199,8 +207,7 @@ namespace SCXInputBridge
             _ltSoftFired = false; _rtSoftFired = false;
             _ltFullLatch = false; _rtFullLatch = false;
             _holdSetIdx = -1;
-            Array.Clear(_auxAxes, 0, 8);
-            _auxButtons = 0UL;
+            ResetAuxFrame();
         }
 
         private void SyncProfile(ControllerProfile profile)
@@ -342,8 +349,7 @@ namespace SCXInputBridge
             outXusbBtns = 0;
             outLt = 0; outRt = 0;
             outLx = 0; outLy = 0; outRx = 0; outRy = 0;
-            Array.Clear(_auxAxes, 0, 8);
-            _auxButtons = 0UL;
+            ResetAuxFrame();
             _auxOnlyNow = auxOnlyMode;
             if (profile == null || profile.ActionSets.Count == 0) return;
 
@@ -986,7 +992,8 @@ namespace SCXInputBridge
                     SetAuxAxis(axX, 0);
                     SetAuxAxis(axY, 0);
                 }
-                SetAuxAxis(axF, touch ? Math.Min(32767, (int)rawPressure) : 0);
+                int forceNow = touch ? Math.Max(-32768, Math.Min(32767, ((int)rawPressure * 2) - 32768)) : -32768;
+                SetAuxAxis(axF, forceNow);
 
                 ps.PrevTouch = touch;
                 ps.PrevClick = click;
@@ -1012,7 +1019,7 @@ namespace SCXInputBridge
             {
                 if (cfg.AuxForceAxis != AuxAxisId.None)
                 {
-                    int forceVal = touch ? Math.Min(32767, (int)rawPressure) : 0;
+                    int forceVal = touch ? Math.Max(-32768, Math.Min(32767, ((int)rawPressure * 2) - 32768)) : -32768;
                     SetAuxAxis(cfg.AuxForceAxis, forceVal);
                 }
 
@@ -1221,38 +1228,30 @@ namespace SCXInputBridge
             ref double outRx,
             ref double outRy)
         {
-            if (gc.Mode == GyroMode.Muted) return;
-            bool autoAuxGyro = (gc.Mode == GyroMode.Off);
-            bool isAuxGyro = autoAuxGyro || (gc.Mode == GyroMode.AuxJoystick || gc.Mode == GyroMode.UdpPlugin);
+            if (gc.Mode == GyroMode.Off || gc.Mode == GyroMode.Muted) return;
+            bool isAuxGyro = (gc.Mode == GyroMode.AuxJoystick || gc.Mode == GyroMode.UdpPlugin);
             if (_auxOnlyNow && !isAuxGyro) return;
 
+            bool btnDown = IsGyroButtonActive(gc.Activation, ref st, ltNorm, rtNorm, ltClick, rtClick);
             bool active;
-            if (autoAuxGyro)
+            if (gc.Activation == GyroActivation.AlwaysOn)
             {
                 active = true;
             }
+            else if (gc.ActivationStyle == GyroActivationStyle.Toggle)
+            {
+                if (btnDown && !_prevGyroBtn) _gyroToggleOn = !_gyroToggleOn;
+                active = _gyroToggleOn;
+            }
+            else if (gc.ActivationStyle == GyroActivationStyle.HoldToSuppress)
+            {
+                active = !btnDown;
+            }
             else
             {
-                bool btnDown = IsGyroButtonActive(gc.Activation, ref st, ltNorm, rtNorm, ltClick, rtClick);
-                if (gc.Activation == GyroActivation.AlwaysOn)
-                {
-                    active = true;
-                }
-                else if (gc.ActivationStyle == GyroActivationStyle.Toggle)
-                {
-                    if (btnDown && !_prevGyroBtn) _gyroToggleOn = !_gyroToggleOn;
-                    active = _gyroToggleOn;
-                }
-                else if (gc.ActivationStyle == GyroActivationStyle.HoldToSuppress)
-                {
-                    active = !btnDown;
-                }
-                else
-                {
-                    active = btnDown;
-                }
-                _prevGyroBtn = btnDown;
+                active = btnDown;
             }
+            _prevGyroBtn = btnDown;
             if (!active) return;
 
             // Triton IMU: ~16.4 LSB per deg/s (BMI270 +/-2000 dps)
@@ -1262,23 +1261,22 @@ namespace SCXInputBridge
             double yaw = (gc.SteerAxis == GyroSteerAxis.Roll) ? -gyDps : (gc.SteerAxis == GyroSteerAxis.PlayerSpace ? (-gzDps - 0.35 * gyDps) : -gzDps);
             double pitch = -gxDps;
 
-            double dz = autoAuxGyro ? Math.Max(2.0, gc.DeadzoneDps) : gc.DeadzoneDps;
             double magDps = Math.Sqrt(yaw * yaw + pitch * pitch);
-            if (magDps < dz) return;
+            if (magDps < gc.DeadzoneDps) return;
 
             if (gc.InvertX) yaw = -yaw;
             if (gc.InvertY) pitch = -pitch;
 
-            double damp = autoAuxGyro ? 1.0 : (1.0 - (gc.TriggerDampening * rtNorm));
-            double sens = autoAuxGyro ? 1.0 : (gc.Sensitivity * damp);
-            double vScale = autoAuxGyro ? 1.0 : gc.VerticalScale;
+            double damp = 1.0 - (gc.TriggerDampening * rtNorm);
+            double sens = gc.Sensitivity * damp;
+            double vScale = gc.VerticalScale;
 
             if (isAuxGyro)
             {
                 int axX = (int)Math.Round(Math.Max(-1.0, Math.Min(1.0, (yaw / 90.0) * sens)) * 32767.0);
                 int axY = (int)Math.Round(Math.Max(-1.0, Math.Min(1.0, (-pitch / 90.0) * sens * vScale)) * 32767.0);
-                SetAuxAxis(autoAuxGyro ? AuxAxisId.Rz : gc.AuxAxisX, axX);
-                SetAuxAxis(autoAuxGyro ? AuxAxisId.Ry : gc.AuxAxisY, axY);
+                SetAuxAxis(gc.AuxAxisX, axX);
+                SetAuxAxis(gc.AuxAxisY, axY);
             }
             else if (gc.Mode == GyroMode.AsMouse)
             {

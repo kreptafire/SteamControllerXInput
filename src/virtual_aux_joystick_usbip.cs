@@ -37,15 +37,16 @@ namespace SCXInputBridge
         private const ushort AuxPidDeck = 0xDF01;
         private const ushort AuxPidSteamController = 0xDF02;
 
-        private const int ReportLength = 18; // 8 * uint16 (16 B) + 16 buttons (2 B)
+        private const int ReportLength = 14; // 6 * uint16 (12 B) + 16 buttons (2 B)
         private const int KeepaliveIntervalMs = 50;
+        private static readonly int[] WireAxisMap = new int[] { 0, 1, 2, 3, 6, 7 }; // X, Y, Z, Rx, Slider, Dial
 
         private static int _nextInstanceSlot = 0;
         private static readonly string CachedUsbipExe = FindUsbipExe();
 
-        // 54-byte HID Report Descriptor: Generic Desktop Joystick (0x04), NO Report ID.
-        // 8 x 16-bit unsigned axes (0..65535, center 32768): X, Y, Z, Rx, Ry, Rz, Slider, Dial.
-        // 64 x 1-bit buttons (Button 1..64).
+        // 50-byte HID Report Descriptor: Generic Desktop Joystick (0x04), NO Report ID.
+        // 6 x 16-bit unsigned axes (0..65535): X, Y, Z, Rx (50% center), Slider, Dial (0% rest).
+        // 16 x 1-bit buttons (Button 1..16).
         // Note: 0x27 0xFF 0xFF 0x00 0x00 encodes unsigned 65535 (0x26 0xFF 0xFF would be signed -1).
         private static readonly byte[] ReportDescIf0 = new byte[]
         {
@@ -57,14 +58,12 @@ namespace SCXInputBridge
             0x09, 0x31,                         //   Usage (Y)
             0x09, 0x32,                         //   Usage (Z)
             0x09, 0x33,                         //   Usage (Rx)
-            0x09, 0x34,                         //   Usage (Ry)
-            0x09, 0x35,                         //   Usage (Rz)
             0x09, 0x36,                         //   Usage (Slider)
             0x09, 0x37,                         //   Usage (Dial)
             0x15, 0x00,                         //   Logical Minimum (0)
             0x27, 0xFF, 0xFF, 0x00, 0x00,       //   Logical Maximum (65535)
             0x75, 0x10,                         //   Report Size (16)
-            0x95, 0x08,                         //   Report Count (8)
+            0x95, 0x06,                         //   Report Count (6)
             0x81, 0x02,                         //   Input (Data,Var,Abs)
             0x05, 0x09,                         //   Usage Page (Button)
             0x19, 0x01,                         //   Usage Minimum (0x01)
@@ -79,7 +78,7 @@ namespace SCXInputBridge
 
         private static readonly byte[] HidDescIf0 = new byte[]
         {
-            0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, 0x36, 0x00 // wDescriptorLength = 54 (0x0036)
+            0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, 0x32, 0x00 // wDescriptorLength = 50 (0x0032)
         };
 
         // Total length 34 bytes: Config (9) + Interface (9) + HID (9) + Endpoint 1 IN (7)
@@ -87,7 +86,7 @@ namespace SCXInputBridge
         {
             0x09, 0x02, 0x22, 0x00, 0x01, 0x01, 0x00, 0x80, 0x32,
             0x09, 0x04, 0x00, 0x00, 0x01, 0x03, 0x00, 0x00, 0x00,
-            0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, 0x36, 0x00,
+            0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, 0x32, 0x00,
             0x07, 0x05, 0x81, 0x03, 0x20, 0x00, 0x04 // EP1 IN, Interrupt, max 32 B, 4 ms (250 Hz)
         };
 
@@ -234,14 +233,15 @@ namespace SCXInputBridge
             return sb.Length > 0 ? sb.ToString() : fallback;
         }
 
-        private static void FillNeutralReport(byte[] report24)
+        private static void FillNeutralReport(byte[] report)
         {
-            Array.Clear(report24, 0, ReportLength);
-            for (int i = 0; i < 8; i++)
+            Array.Clear(report, 0, ReportLength);
+            for (int i = 0; i < 4; i++)
             {
-                report24[i * 2] = 0x00;
-                report24[i * 2 + 1] = 0x80; // 32768 center
+                report[i * 2] = 0x00;
+                report[i * 2 + 1] = 0x80; // X, Y, Z, Rx = 32768 (50% center)
             }
+            // Slider (bytes 8..9) and Dial (bytes 10..11) rest at 0 (0% pressure)
         }
 
         public void EnsureAttached()
@@ -278,25 +278,27 @@ namespace SCXInputBridge
 
         public void ResetNeutral(long nowMs)
         {
-            short[] zeros = new short[8];
-            PushState(zeros, 0UL, nowMs);
+            short[] neutral = new short[] { 0, 0, 0, 0, 0, 0, short.MinValue, short.MinValue };
+            PushState(neutral, 0UL, nowMs);
         }
 
         public void PushState(short[] signedAxes8, ulong buttons64, long nowMs)
         {
             if (_disposed) return;
             byte[] next = new byte[ReportLength];
-            for (int i = 0; i < 8; i++)
+            for (int w = 0; w < 6; w++)
             {
-                int s = (signedAxes8 != null && i < signedAxes8.Length) ? (int)signedAxes8[i] : 0;
+                int srcIdx = WireAxisMap[w];
+                int def = (w >= 4) ? short.MinValue : 0; // Slider/Dial default 0% (-32768)
+                int s = (signedAxes8 != null && srcIdx < signedAxes8.Length) ? (int)signedAxes8[srcIdx] : def;
                 int u = s + 32768;
                 if (u < 0) u = 0;
                 if (u > 65535) u = 65535;
-                next[i * 2] = (byte)(u & 0xFF);
-                next[i * 2 + 1] = (byte)((u >> 8) & 0xFF);
+                next[w * 2] = (byte)(u & 0xFF);
+                next[w * 2 + 1] = (byte)((u >> 8) & 0xFF);
             }
-            next[16] = (byte)(buttons64 & 0xFFUL);
-            next[17] = (byte)((buttons64 >> 8) & 0xFFUL);
+            next[12] = (byte)(buttons64 & 0xFFUL);
+            next[13] = (byte)((buttons64 >> 8) & 0xFFUL);
 
             PendingUrb urb = null;
             NetworkStream stream = null;

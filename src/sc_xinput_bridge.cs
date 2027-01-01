@@ -1352,6 +1352,7 @@ namespace SCXInputBridge
         public string RemoteDeckPin { get; private set; }
         public RemoteViGEmMode RemoteDeckViGEmMode { get; private set; }
         public bool EnableLegacyUdpServer { get; private set; }
+        public bool EnableDsuServer { get; private set; }
         private readonly Dictionary<string, string> _deviceProfiles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         public SettingsStore(string _ignoredExeDir)
@@ -1377,6 +1378,7 @@ namespace SCXInputBridge
             RemoteDeckPin = "";
             RemoteDeckViGEmMode = RemoteViGEmMode.Auto;
             EnableLegacyUdpServer = false;
+            EnableDsuServer = true;
             Load();
         }
 
@@ -1450,6 +1452,11 @@ namespace SCXInputBridge
                         {
                             EnableLegacyUdpServer = ParseBool(val);
                         }
+                        else if (key.Equals("enable_dsu_server", StringComparison.OrdinalIgnoreCase) ||
+                                 key.Equals("EnableDsuServer", StringComparison.OrdinalIgnoreCase))
+                        {
+                            EnableDsuServer = ParseBool(val);
+                        }
                         else if (key.StartsWith("DeviceProfile.", StringComparison.OrdinalIgnoreCase))
                         {
                             string devId = key.Substring("DeviceProfile.".Length).Trim();
@@ -1490,7 +1497,8 @@ namespace SCXInputBridge
                         "RemoteDeckEnabled=" + (RemoteDeckEnabled ? "1" : "0"),
                         "RemoteDeckPin=" + (RemoteDeckPin ?? ""),
                         "RemoteDeckViGEmMode=" + RemoteDeckViGEmMode.ToString(),
-                        "enable_legacy_udp_server=" + (EnableLegacyUdpServer ? "1" : "0")
+                        "enable_legacy_udp_server=" + (EnableLegacyUdpServer ? "1" : "0"),
+                        "enable_dsu_server=" + (EnableDsuServer ? "1" : "0")
                     };
                     foreach (KeyValuePair<string, string> kv in _deviceProfiles)
                     {
@@ -1520,6 +1528,7 @@ namespace SCXInputBridge
         public void SetRemoteDeckPin(string pin) { lock (_lock) { RemoteDeckPin = pin ?? ""; } Save(); }
         public void SetRemoteDeckViGEmMode(RemoteViGEmMode v) { lock (_lock) { RemoteDeckViGEmMode = v; } Save(); }
         public void SetEnableLegacyUdpServer(bool v) { lock (_lock) { EnableLegacyUdpServer = v; } Save(); }
+        public void SetEnableDsuServer(bool v) { lock (_lock) { EnableDsuServer = v; } Save(); }
 
         public string GetProfileForDevice(string deviceId, string controllerType)
         {
@@ -2111,6 +2120,7 @@ namespace SCXInputBridge
         private volatile bool _externalX360Detected = false;
         private readonly RemoteTouchInjector _remoteTouch = new RemoteTouchInjector();
         private readonly SteamActiveProfileMonitor _steamProfileMonitor = new SteamActiveProfileMonitor();
+        private readonly CemuhookDsuServer _dsuServer = new CemuhookDsuServer();
 
         private long _lastLegacyMs = 0;
         private bool _legacyNonZero = false;
@@ -2177,6 +2187,10 @@ namespace SCXInputBridge
                 StartConsumerBus(_primaryBus, "SC_UdpPrimary41955");
                 StartConsumerBus(_deckBus, "SC_UdpDeck41958");
             }
+            if (Settings.EnableDsuServer)
+            {
+                _dsuServer.Start(() => GetDeviceSnapshots());
+            }
 
             _watchThread = new Thread(WatcherLoop) { IsBackground = true, Name = "SC_Watcher" };
             _hidMgrThread = new Thread(HidManagerLoop) { IsBackground = true, Name = "SC_HidManager" };
@@ -2225,6 +2239,10 @@ namespace SCXInputBridge
                 StartConsumerBus(_primaryBus, "SC_UdpPrimary41955");
                 StartConsumerBus(_deckBus, "SC_UdpDeck41958");
             }
+            if (Settings.EnableDsuServer)
+            {
+                _dsuServer.Start(() => GetDeviceSnapshots());
+            }
             else
             {
                 StopConsumerBus(_primaryBus);
@@ -2261,18 +2279,36 @@ namespace SCXInputBridge
             if (aux != null) aux.PushState(axes, btns, nowMs);
         }
 
+        public void ApplyDsuServerSetting()
+        {
+            if (!_running) return;
+            if (Settings.EnableDsuServer) _dsuServer.Start(() => GetDeviceSnapshots());
+            else _dsuServer.Stop();
+        }
+
+        private int GetSessionDsuSlot(ControllerSession sess)
+        {
+            ControllerSessionSnapshot[] devs = GetDeviceSnapshots();
+            for (int i = 0; i < devs.Length && i < 4; i++)
+            {
+                if (string.Equals(devs[i].DeviceId, sess.DeviceId, StringComparison.OrdinalIgnoreCase))
+                    return i;
+            }
+            return -1;
+        }
+
         private void PushSessionAuxNeutral(ControllerSession sess, long nowMs, string filterSummary)
         {
-            short[] zeros = new short[8];
+            short[] neutral = new short[] { 0, 0, 0, 0, 0, 0, short.MinValue, short.MinValue };
             VirtualAuxHidUsbipDevice aux;
             lock (sess.StateLock)
             {
-                Array.Clear(sess.LastAuxAxes, 0, 8);
+                Buffer.BlockCopy(neutral, 0, sess.LastAuxAxes, 0, 16);
                 sess.LastAuxButtons = 0UL;
                 sess.SteamFilterSummary = filterSummary ?? "";
                 aux = sess.AuxJoystick;
             }
-            if (aux != null) aux.PushState(zeros, 0UL, nowMs);
+            if (aux != null) aux.PushState(neutral, 0UL, nowMs);
         }
 
         private ControllerProfile ResolveActiveProfileForSession(ControllerSession sess)
@@ -2939,6 +2975,17 @@ namespace SCXInputBridge
 
             // Always keep the generic Aux HID Flight Joystick attached while controller is connected
             EnsureSessionAuxAttached(sess);
+
+            // Feed built-in Cemuhook DSU v1001 Motion Server (zero-alloc when no client subscribed)
+            if (Settings.EnableDsuServer && _dsuServer.IsListening)
+            {
+                int dsuSlot = GetSessionDsuSlot(sess);
+                if (dsuSlot >= 0)
+                {
+                    long nowUs = (long)((readDoneTicks * 1000000.0) / Stopwatch.Frequency);
+                    _dsuServer.PushControllerState(dsuSlot, sess.DeviceId, sess.Transport, sess.BatteryPct, ref st, nowMs, nowUs);
+                }
+            }
 
             // Stream to optional localhost consumer buses only when explicitly enabled
             if (Settings.EnableLegacyUdpServer)
@@ -3890,6 +3937,7 @@ namespace SCXInputBridge
             _running = false;
             _remoteTouch.ReleaseAllContacts();
             CloseRemoteDeckUdp();
+            try { _dsuServer.Dispose(); } catch { }
             try { if (_primaryBus.Udp != null) _primaryBus.Udp.Close(); } catch { }
             try { if (_deckBus.Udp != null) _deckBus.Udp.Close(); } catch { }
 
@@ -4893,7 +4941,7 @@ namespace SCXInputBridge
         private readonly NotifyIcon _tray;
         private readonly ToolStripMenuItem _miStatus;
         private readonly ToolStripMenuItem _miDesktop, _miGamepad;
-        private readonly ToolStripMenuItem _miTrackball, _miHaptics, _miSteam, _miToasts, _miLegacyUdp;
+        private readonly ToolStripMenuItem _miTrackball, _miHaptics, _miSteam, _miToasts, _miDsuServer, _miLegacyUdp;
         private readonly ToolStripMenuItem _miFricLow, _miFricMed, _miFricHigh;
         private readonly ToolStripMenuItem _miSensLow, _miSensMed, _miSensHigh;
         private readonly ToolStripMenuItem _miScrCirc, _miScrVert;
@@ -4983,6 +5031,8 @@ namespace SCXInputBridge
 
             _miSteam = new ToolStripMenuItem("Yield to Steam (Auto-Pause)");
             _miSteam.Click += (s, e) => { _engine.Settings.SetYieldToSteam(!_engine.Settings.YieldToSteam); UpdateTray(); };
+            _miDsuServer = new ToolStripMenuItem("Cemuhook DSU Motion Server (:26760)");
+            _miDsuServer.Click += (s, e) => { _engine.Settings.SetEnableDsuServer(!_engine.Settings.EnableDsuServer); _engine.ApplyDsuServerSetting(); UpdateTray(); };
             _miLegacyUdp = new ToolStripMenuItem("Legacy Localhost UDP Server (:41955/:41958)");
             _miLegacyUdp.Click += (s, e) => { _engine.Settings.SetEnableLegacyUdpServer(!_engine.Settings.EnableLegacyUdpServer); _engine.ApplyLegacyUdpServerSetting(); UpdateTray(); };
 
@@ -5023,6 +5073,7 @@ namespace SCXInputBridge
                 subTrackpad,
                 new ToolStripSeparator(),
                 _miSteam,
+                _miDsuServer,
                 _miLegacyUdp,
                 new ToolStripSeparator(),
                 miTester,
@@ -5349,6 +5400,7 @@ namespace SCXInputBridge
             for (int i = 0; i < SwitchMeta.All.Length; i++)
                 _miSwitches[i].Checked = SwitchMeta.All[i] == curSw;
             _miSteam.Checked = _engine.Settings.YieldToSteam;
+            _miDsuServer.Checked = _engine.Settings.EnableDsuServer;
             _miLegacyUdp.Checked = _engine.Settings.EnableLegacyUdpServer;
             _miTrackball.Checked = _engine.Settings.TrackballEnabled;
             _miHaptics.Checked = _engine.Settings.TrackpadHaptics;

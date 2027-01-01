@@ -66,7 +66,7 @@ namespace SteamControllerXInputSetup
     {
         public const string AppTitle = "Steam Controller (Xinput)";
         public const string DeckTitle = "Steam Deck (Xinput)";
-        public const string AppVersion = "1.5.1";
+        public const string AppVersion = "1.5.2";
         public const string Publisher = "kreptafire";
         public const string UninstallKeyName = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SteamControllerXInput";
         public const string OemKeyPath = @"System\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM\VID_045E&PID_028E";

@@ -649,8 +649,8 @@ var AUX_AXIS_LABELS = {
   Rx:'Right Pad Y (Aux Rx)',
   Ry:'Gyro Axis 1 - Pitch (Aux Ry)',
   Rz:'Gyro Axis 2 - Yaw/Roll (Aux Rz)',
-  Slider:'Left Force / Trigger (Aux Slider)',
-  Dial:'Right Force / Trigger (Aux Dial)'
+  Slider:'Left Pad Force (Aux Slider)',
+  Dial:'Right Pad Force (Aux Dial)'
 };
 var AUX_STYLE_LABELS = {
   SpringCenter:'Spring Center (Joystick)',
@@ -703,7 +703,7 @@ function defaultAuxBtnForTitle(label) {
   return 0;
 }
 function auxAxisSelect(cur, onExpr, allowNone) {
-  var keys = allowNone ? ['None','X','Y','Z','Rx','Ry','Rz','Slider','Dial'] : ['X','Y','Z','Rx','Ry','Rz','Slider','Dial'];
+  var keys = allowNone ? ['None','X','Y','Z','Rx','Slider','Dial'] : ['X','Y','Z','Rx','Slider','Dial'];
   var html = '<select class="os-select" onchange="' + onExpr + '">';
   keys.forEach(function(k) {
     html += '<option value="' + k + '"' + (cur === k ? ' selected' : '') + '>' + esc(AUX_AXIS_LABELS[k] || k) + '</option>';
@@ -902,7 +902,7 @@ function renderSummary() {
 
   q += '<div class="os-row"><div class="os-glyph">' + glyphImg('Gyro') + '</div>' +
        '<div class="os-row-label">Gyro Behavior</div>' +
-       enumSelect(['Off','AsMouse','AsJoystickRight','AsJoystickLeft','AuxJoystick','Muted'], s.gyro.mode, function(v) { return 'setGyroMode(\'' + v + '\')'; }) +
+       enumSelect(['Off','AsMouse','AsJoystickRight','AsJoystickLeft','AuxJoystick'], s.gyro.mode, function(v) { return 'setGyroMode(\'' + v + '\')'; }) +
        '<button class="btn btn-sm btn-icon" onclick="APP.editCat=\'Gyro\';showView(\'edit\')">&#9881;</button></div>';
 
   document.getElementById('sumQuickSettings').innerHTML = q;
@@ -913,7 +913,7 @@ function prettyMode(v) {
     AsMouse:'As Mouse', AsJoystick:'As Joystick', DPad:'Directional Pad', ScrollWheel:'Scroll Wheel',
     ButtonPad:'Button Pad', Disabled:'Auto (Aux if unbound)', UdpPlugin:'Aux (Auto)', AuxJoystick:'Aux Joystick Axis',
     AuxAxis:'Aux Axis', JoystickMove:'Joystick',
-    Off:'Auto (Aux Gyro)', Muted:'Muted (Silent on Aux)', AsJoystickRight:'As Joystick (Right)', AsJoystickLeft:'As Joystick (Left)',
+    Off:'Off (DSU Motion Telemetry)', Muted:'Off (DSU Motion Telemetry)', AsJoystickRight:'As Joystick (Right)', AsJoystickLeft:'As Joystick (Left)',
     LeftTrigger:'Analog Left Trigger', RightTrigger:'Analog Right Trigger'
   }[v] || v;
 }
@@ -1112,10 +1112,10 @@ function renderGyroCat(s) {
   var gc = s.gyro;
   var acts = ['AlwaysOn','LeftTriggerSoft','LeftTriggerFull','RightTriggerSoft','RightTriggerFull','RightPadTouch','LeftPadTouch','RightStickTouch','LeftStickTouch','L4','L5','R4','R5','L1','R1','LeftGripTouch','RightGripTouch'];
   return '<div class="detail-head"><h2 class="detail-title">Gyroscope</h2></div><div class="os-list">' +
-    '<div class="os-row"><div class="os-glyph">' + glyphImg('Gyro') + '</div><div class="os-row-label">Gyro Behavior</div>' + enumSelect(['Off','AsMouse','AsJoystickRight','AsJoystickLeft','AuxJoystick','Muted'], gc.mode, function(v) { return 'setGyroMode(\'' + v + '\')'; }) + '</div>' +
+    '<div class="os-row"><div class="os-glyph">' + glyphImg('Gyro') + '</div><div class="os-row-label">Gyro Behavior</div>' + enumSelect(['Off','AsMouse','AsJoystickRight','AsJoystickLeft','AuxJoystick'], gc.mode, function(v) { return 'setGyroMode(\'' + v + '\')'; }) + '</div>' +
     ((gc.mode === 'AuxJoystick' || gc.mode === 'UdpPlugin') ? (
-      '<div class="os-row"><div class="os-row-label">Gyro Horizontal Axis</div>' + auxAxisSelect(gc.auxAxisX || 'Rz', 'curSet().gyro.auxAxisX=this.value;markDirty();saveActiveProfile(true)', false) + '</div>' +
-      '<div class="os-row"><div class="os-row-label">Gyro Vertical Axis</div>' + auxAxisSelect(gc.auxAxisY || 'Ry', 'curSet().gyro.auxAxisY=this.value;markDirty();saveActiveProfile(true)', false) + '</div>'
+      '<div class="os-row"><div class="os-row-label">Gyro Horizontal Axis</div>' + auxAxisSelect(gc.auxAxisX || 'Z', 'curSet().gyro.auxAxisX=this.value;markDirty();saveActiveProfile(true)', false) + '</div>' +
+      '<div class="os-row"><div class="os-row-label">Gyro Vertical Axis</div>' + auxAxisSelect(gc.auxAxisY || 'Rx', 'curSet().gyro.auxAxisY=this.value;markDirty();saveActiveProfile(true)', false) + '</div>'
     ) : '') +
     '<div class="os-row"><div class="os-row-label">Gyro Enable Button</div><select class="os-select" onchange="curSet().gyro.activation=this.value;markDirty();saveActiveProfile(true)">' + acts.map(function(a){ return '<option value="'+a+'"'+(a===gc.activation?' selected':'')+'>'+a+'</option>'; }).join('') + '</select></div>' +
     '<div class="os-row"><div class="os-row-label">Button Behavior</div>' + enumSelect(['HoldToEnable','HoldToSuppress','Toggle'], gc.activationStyle, function(v) { return 'curSet().gyro.activationStyle=\'' + v + '\';markDirty();saveActiveProfile(true)'; }) + '</div>' +
@@ -1385,8 +1385,8 @@ function setPickerTab(tab) {
       { title:'Pads, Cap-Touches & Triggers', btns:[5,6,7,8,9,10,11,12,15,16] }
     ];
     var ah = '<div style="margin-bottom:14px;padding:12px 14px;border:1px solid rgba(56,189,248,0.35);border-radius:10px;background:rgba(56,189,248,0.08);display:flex;align-items:center;justify-content:space-between;gap:12px">' +
-      '<div><div style="font-weight:600;color:var(--udp)">Direct Aux Flight Controller Channel (16 Buttons + 8 Axes)</div>' +
-      '<div style="font-size:11.5px;color:var(--muted);margin-top:2px">Unbound extra controls automatically drive the Aux HID Joystick (no separate Aux profile needed). Controls bound to Keyboard/Mouse/Gamepad stay silent on Aux.</div></div>' +
+      '<div><div style="font-weight:600;color:var(--udp)">Direct Aux Flight Controller Channel (6 Axes + 16 Buttons)</div>' +
+      '<div style="font-size:11.5px;color:var(--muted);margin-top:2px">X/Y &amp; Z/Rx = Trackpads, Slider/Dial = Pad Force (0→100%). Unbound extra controls automatically drive Aux; Gyro/Accel stream via Cemuhook DSU (:26760).</div></div>' +
       '<button class="btn btn-primary" style="background:var(--udp);color:#06131a;white-space:nowrap" onclick="applyPickedTarget({kind:\'AuxButton\',auxButton:' + defBtn + '})">Bind as ' + esc(auxBtnLabel(defBtn)) + '</button></div>';
     groups.forEach(function(gr) {
       ah += '<div style="font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:10px 0 6px">' + esc(gr.title) + '</div>' +

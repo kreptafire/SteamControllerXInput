@@ -51,8 +51,8 @@ namespace SCXInputBridge
                 case AuxAxisId.Rx: return "Right Pad Y (Aux Rx)";
                 case AuxAxisId.Ry: return "Gyro Axis 1 - Pitch (Aux Ry)";
                 case AuxAxisId.Rz: return "Gyro Axis 2 - Yaw/Roll (Aux Rz)";
-                case AuxAxisId.Slider: return "Left Force / Trigger (Aux Slider)";
-                case AuxAxisId.Dial: return "Right Force / Trigger (Aux Dial)";
+                case AuxAxisId.Slider: return "Left Pad Force (Aux Slider)";
+                case AuxAxisId.Dial: return "Right Pad Force (Aux Dial)";
                 default: return "None";
             }
         }
@@ -841,8 +841,8 @@ namespace SCXInputBridge
             SteerAxis = GyroSteerAxis.Yaw;
             DeadzoneDps = 1.5;
             Haptic = HapticStrength.Off;
-            AuxAxisX = AuxAxisId.Rz;
-            AuxAxisY = AuxAxisId.Ry;
+            AuxAxisX = AuxAxisId.Z;
+            AuxAxisY = AuxAxisId.Rx;
         }
 
         public GyroConfig Clone()
@@ -1635,8 +1635,8 @@ namespace SCXInputBridge
             g.TriggerDampening = Math.Max(0.0, Math.Min(0.9, n.GetDouble("damp", 0.0)));
             g.DeadzoneDps = Math.Max(0.0, Math.Min(15.0, n.GetDouble("dz", 1.5)));
             g.Haptic = ParseEnum(n.GetString("haptic", ""), HapticStrength.Off);
-            g.AuxAxisX = ParseEnum(n.GetString("aux_ax_x", ""), AuxAxisId.Rz);
-            g.AuxAxisY = ParseEnum(n.GetString("aux_ax_y", ""), AuxAxisId.Ry);
+            g.AuxAxisX = ParseEnum(n.GetString("aux_ax_x", ""), AuxAxisId.Z);
+            g.AuxAxisY = ParseEnum(n.GetString("aux_ax_y", ""), AuxAxisId.Rx);
             return g;
         }
     }
