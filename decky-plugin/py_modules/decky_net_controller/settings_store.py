@@ -44,6 +44,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "stream_to_pc_enabled": False,
     "auto_stream_with_moonlight": True,
     "pc_host": "",
+    "draft_pc_host": "",
     "pc_port": 41957,
     "stream_hz": 250,
     "pc_xinput_mode": "auto",           # auto | udp_only | always_x360
@@ -149,6 +150,8 @@ class SettingsStore:
 
         if isinstance(data, dict):
             self.apply_settings(data.get("settings", {}), save=False)
+            if not self.settings.get("draft_pc_host") and self.settings.get("pc_host"):
+                self.settings["draft_pc_host"] = self.settings["pc_host"]
             raw_profiles = data.get("profiles", {})
             if isinstance(raw_profiles, dict):
                 self.profiles = {}
@@ -211,8 +214,12 @@ class SettingsStore:
         ):
             if k in patch:
                 s[k] = bool(patch[k])
+        if "draft_pc_host" in patch and isinstance(patch["draft_pc_host"], str):
+            s["draft_pc_host"] = patch["draft_pc_host"].strip()
         if "pc_host" in patch and isinstance(patch["pc_host"], str):
             s["pc_host"] = patch["pc_host"].strip()
+            if "draft_pc_host" not in patch and s["pc_host"]:
+                s["draft_pc_host"] = s["pc_host"]
         if "pc_port" in patch:
             try:
                 p = int(patch["pc_port"])

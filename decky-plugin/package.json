@@ -1,6 +1,6 @@
 {
   "name": "decky-net-controller",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Non-intrusive Steam Deck extra HID flight joystick and UDP bridge to Windows SteamControllerXInput",
   "type": "module",
   "scripts": {

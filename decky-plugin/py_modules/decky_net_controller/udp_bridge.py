@@ -176,6 +176,7 @@ class UdpBridge:
         self.pc_is_paired: bool = False
         self.needs_pairing: bool = False
         self.external_flag_sent: bool = False
+        self.auto_forwarding_active: bool = False
         self.tx_pps: int = 0
         self._tx_window_cnt: int = 0
         self._tx_window_t: float = time.monotonic()
@@ -254,6 +255,7 @@ class UdpBridge:
         self.pc_vigem_serial = 0
         self.pc_external_x360_suppressed = False
         self.external_flag_sent = False
+        self.auto_forwarding_active = False
         self.tx_pps = 0
 
     def _sync_local_scx(self, enabled: bool, expose_lan: bool) -> None:
@@ -486,11 +488,13 @@ class UdpBridge:
             self.needs_pairing = True
             self.pc_is_paired = False
             self._pc_active = False
+            self.auto_forwarding_active = False
             self.tx_pps = 0
             return
 
         self.needs_pairing = False
         self._pc_active = True
+        self.auto_forwarding_active = bool(auto_stream and not manual_stream)
 
         sock = self._ensure_pc_sock()
         if sock is None:
@@ -522,8 +526,9 @@ class UdpBridge:
         min_dt = 1.0 / target_hz
         if st is not None and (now - self._last_pc_tx) >= min_dt:
             self._last_pc_tx = now
-            xinput_mode = str(settings.get("pc_xinput_mode", "auto"))
-            suppress_x360 = (xinput_mode == "udp_only") or (xinput_mode == "auto" and streamer_active)
+            # Manual Connect toggle (stream_to_pc_enabled=True) => Full Controller Emulation (suppress_x360=False).
+            # Automatic background forwarding (stream_to_pc_enabled=False, streamer_active=True) => UDP-Only extras (suppress_x360=True).
+            suppress_x360 = not manual_stream
             self.external_flag_sent = suppress_x360
 
             flags = FLAG_HID_CONNECTED | FLAG_HAS_STATE_DATA

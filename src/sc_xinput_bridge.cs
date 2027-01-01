@@ -2769,9 +2769,11 @@ namespace SCXInputBridge
             bool suppressed;
             if (isRemoteDeck)
             {
+                // Remote Deck explicitly sets ExternalFlagFromRemote (0x20) during automatic background
+                // forwarding (Steam Play / Moonlight) and clears it (0) only when the user manually turns
+                // ON the Decky "Connect" full-controller toggle.
                 suppressed = sess.ExternalFlagFromRemote ||
-                             Settings.RemoteDeckViGEmMode == RemoteViGEmMode.Never ||
-                             (Settings.RemoteDeckViGEmMode == RemoteViGEmMode.Auto && _externalX360Detected);
+                             Settings.RemoteDeckViGEmMode == RemoteViGEmMode.Never;
             }
             else
             {
@@ -2792,13 +2794,13 @@ namespace SCXInputBridge
                 standaloneDesktopNow = sess.StandaloneDesktop;
             }
 
-            bool wantRemoteNativeSteam = isRemoteDeck && _steamYielded && !_testIsolate && !standaloneDesktopNow && VirtualSteamDeckUsbipDevice.IsUsbipAvailable;
+            bool wantRemoteNativeSteam = isRemoteDeck && !suppressed && _steamYielded && !_testIsolate && !standaloneDesktopNow && VirtualSteamDeckUsbipDevice.IsUsbipAvailable;
 
             if (!wasConnected && isRemoteDeck)
             {
                 string connMsg = wantRemoteNativeSteam
                     ? "Native Steam Input (28DE:1205) active"
-                    : (suppressed ? "Augmented UDP active (Apollo/Sunshine 360)" : "Steam Deck (Xinput) ready");
+                    : (suppressed ? "Augmented UDP active (Steam Play / Moonlight)" : "Steam Deck (Xinput) ready");
                 EnqueueToast(sess.DisplayName + " Connected", connMsg, Color.FromArgb(56, 189, 248));
             }
 
@@ -2851,6 +2853,14 @@ namespace SCXInputBridge
             else if (isRemoteDeck && sess.VirtualSteamInput != null)
             {
                 sess.VirtualSteamInput.EnsureDetached();
+            }
+
+            if (isRemoteDeck && suppressed)
+            {
+                sess.Runtime.ReleaseAll();
+                sess.Desktop.ReleaseAll();
+                sess.ZeroPad(true);
+                return;
             }
 
             if (!isRemoteDeck && _steamYielded)
@@ -3250,8 +3260,7 @@ namespace SCXInputBridge
                         byte replyFlags = DeckPairingManager.ReplyFlagPinRequired;
                         if (DeckPairing.IsPaired(devId)) replyFlags |= DeckPairingManager.ReplyFlagIsPaired;
                         bool extSup = (sess != null && sess.VigemSuppressedByExternal) ||
-                                      Settings.RemoteDeckViGEmMode == RemoteViGEmMode.Never ||
-                                      (Settings.RemoteDeckViGEmMode == RemoteViGEmMode.Auto && _externalX360Detected);
+                                      Settings.RemoteDeckViGEmMode == RemoteViGEmMode.Never;
                         if (extSup) replyFlags |= DeckPairingManager.ReplyFlagExternalX360Suppressed;
 
                         byte[] reply = new byte[44];

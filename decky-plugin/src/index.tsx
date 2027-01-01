@@ -8,12 +8,17 @@ import {
   SliderField,
   TextField,
   ToggleField,
-  definePlugin,
   showModal,
   staticClasses,
 } from "@decky/ui";
-import { addEventListener, callable, removeEventListener } from "@decky/api";
-import { FC, useEffect, useState } from "react";
+import {
+  addEventListener,
+  callable,
+  definePlugin,
+  removeEventListener,
+  useQuickAccessVisible,
+} from "@decky/api";
+import { FC, useEffect, useRef, useState } from "react";
 import { FaGamepad } from "react-icons/fa";
 
 interface PluginSettings {
@@ -25,6 +30,7 @@ interface PluginSettings {
   stream_to_pc_enabled: boolean;
   auto_stream_with_moonlight: boolean;
   pc_host: string;
+  draft_pc_host?: string;
   pc_port: number;
   stream_hz: number;
   pc_xinput_mode: "auto" | "udp_only" | "always_x360";
@@ -97,10 +103,12 @@ interface PluginStatus {
   pc_is_paired: boolean;
   needs_pairing: boolean;
   tx_pps: number;
+  auto_forwarding_active?: boolean;
   capture_open: boolean;
   device_id: string;
   device_name: string;
   saved_hosts: SavedHost[];
+  discovered_pcs?: DiscoveredPc[];
   pairing: PairingInfo;
   settings: PluginSettings;
   profile: AuxProfile;
@@ -121,9 +129,9 @@ const getStatus = callable<[], PluginStatus>("get_status");
 const updateSettings = callable<[Partial<PluginSettings>], PluginStatus>("update_settings");
 const updateProfile = callable<[string, Partial<AuxProfile>], PluginStatus>("update_profile");
 const resetProfile = callable<[string], PluginStatus>("reset_profile");
-const setAppState = callable<[string, string, boolean], boolean>("set_app_state");
+const setAppState = callable<[string, string, boolean, boolean], boolean>("set_app_state");
 const setCaptureOverlayOpen = callable<[boolean], boolean>("set_capture_overlay_open");
-const discoverPcs = callable<[], { pcs: DiscoveredPc[] }>("discover_pcs");
+const discoverPcs = callable<[], { pcs: DiscoveredPc[]; status?: PluginStatus }>("discover_pcs");
 const connectHost = callable<[string, number], { ok: boolean; error?: string; needs_pin?: boolean; pairing?: PairingInfo; status?: PluginStatus }>("connect_host");
 const disconnectHost = callable<[], PluginStatus>("disconnect_host");
 const startPairing = callable<[string, number], { ok: boolean; error?: string; pairing?: PairingInfo }>("start_pairing");
@@ -157,11 +165,98 @@ const SHIFT_GRIP_OPTIONS = [
   { data: "R5", label: "R5 (Shifts Buttons 1–24 → 41–64)" },
 ];
 
-const XINPUT_MODE_OPTIONS = [
-  { data: "auto", label: "Auto (No dup 360 w/ Apollo/Moonlight)" },
-  { data: "udp_only", label: "Augmented UDP Only (Never create 360)" },
-  { data: "always_x360", label: "Always Create PC Xbox 360" },
-];
+const uiStore: {
+  status: PluginStatus | null;
+  discovered: DiscoveredPc[];
+  pcHostDraft: string;
+  selectedHostKey: string;
+  hostMsg: string;
+  initialized: boolean;
+  mutationEpoch: number;
+  lastAppId: string | null;
+  lastAppName: string | null;
+  lastRemotePlay: boolean | null;
+  remotePlayActive: boolean;
+  lockModalOpen: boolean;
+  closeLockModal: (() => void) | null;
+  inputsLocked: boolean;
+} = {
+  status: null,
+  discovered: [],
+  pcHostDraft: "",
+  selectedHostKey: CUSTOM_HOST_VALUE,
+  hostMsg: "",
+  initialized: false,
+  mutationEpoch: 0,
+  lastAppId: null,
+  lastAppName: null,
+  lastRemotePlay: null,
+  remotePlayActive: false,
+  lockModalOpen: false,
+  closeLockModal: null,
+  inputsLocked: false,
+};
+
+function acquireDeckInputLock(): void {
+  if (uiStore.inputsLocked) return;
+  uiStore.inputsLocked = true;
+  try {
+    (Router as any)?.DisableHomeAndQuickAccessButtons?.();
+  } catch {
+    // ignore
+  }
+  try {
+    (window as any).SteamClient?.Input?.StartControllerDeviceSupportFlow?.(2, 0, () => {});
+  } catch {
+    // ignore
+  }
+}
+
+function releaseDeckInputLock(): void {
+  if (!uiStore.inputsLocked) return;
+  uiStore.inputsLocked = false;
+  try {
+    (window as any).SteamClient?.Input?.EndControllerDeviceSupportFlow?.();
+  } catch {
+    // ignore
+  }
+  try {
+    (Router as any)?.EnableHomeAndQuickAccessButtons?.();
+  } catch {
+    // ignore
+  }
+}
+
+function mergeDiscovered(prev: DiscoveredPc[], incoming: DiscoveredPc[]): DiscoveredPc[] {
+  const map = new Map<string, DiscoveredPc>();
+  for (const item of prev) {
+    if (item && item.ip) map.set(item.ip.toLowerCase(), item);
+  }
+  for (const item of incoming) {
+    if (item && item.ip) map.set(item.ip.toLowerCase(), item);
+  }
+  return Array.from(map.values());
+}
+
+async function syncRunningApp(): Promise<void> {
+  const info = getRunningAppInfo();
+  const rp = uiStore.remotePlayActive;
+  if (
+    info.appId === uiStore.lastAppId &&
+    info.appName === uiStore.lastAppName &&
+    rp === uiStore.lastRemotePlay
+  ) {
+    return;
+  }
+  uiStore.lastAppId = info.appId;
+  uiStore.lastAppName = info.appName;
+  uiStore.lastRemotePlay = rp;
+  try {
+    await setAppState(info.appId, info.appName, false, rp);
+  } catch {
+    // ignore transient loader errors
+  }
+}
 
 function getRunningAppInfo(): { appId: string; appName: string } {
   try {
@@ -322,16 +417,53 @@ const PinPairingModal: FC<{ host: string; port: number; initial: PairingInfo; cl
   );
 };
 
-const CaptureOverlayModal: FC<{ closeModal?: () => void }> = ({ closeModal }) => {
-  const [status, setStatus] = useState<PluginStatus | null>(null);
+const FullControllerLockModal: FC<{ closeModal?: () => void }> = ({ closeModal }) => {
+  const [status, setStatus] = useState<PluginStatus | null>(() => uiStore.status);
+  const disconnectingRef = useRef(false);
+
+  const onTouchDisconnect = async () => {
+    if (disconnectingRef.current) return;
+    disconnectingRef.current = true;
+    ++uiStore.mutationEpoch;
+    releaseDeckInputLock();
+    if (uiStore.status) {
+      uiStore.status = {
+        ...uiStore.status,
+        settings: { ...uiStore.status.settings, stream_to_pc_enabled: false },
+      };
+    }
+    try {
+      const next = await disconnectHost();
+      if (next && typeof next === "object" && next.settings && next.profile) {
+        uiStore.status = next;
+      }
+    } catch {
+      // ignore
+    }
+    if (closeModal) closeModal();
+  };
 
   useEffect(() => {
-    setCaptureOverlayOpen(true);
+    uiStore.lockModalOpen = true;
+    uiStore.closeLockModal = () => {
+      if (closeModal) closeModal();
+    };
+    acquireDeckInputLock();
+    setCaptureOverlayOpen(true).catch(() => {});
+
     let alive = true;
     const poll = async () => {
       try {
         const s = await getStatus();
-        if (alive) setStatus(s);
+        if (!alive) return;
+        if (s && typeof s === "object" && s.settings && s.profile) {
+          setStatus(s);
+          uiStore.status = s;
+          if (!s.settings.stream_to_pc_enabled) {
+            releaseDeckInputLock();
+            if (closeModal) closeModal();
+          }
+        }
       } catch {
         // ignore
       }
@@ -339,6 +471,13 @@ const CaptureOverlayModal: FC<{ closeModal?: () => void }> = ({ closeModal }) =>
     poll();
     const id = window.setInterval(poll, 500);
     const onExit = () => {
+      releaseDeckInputLock();
+      if (uiStore.status) {
+        uiStore.status = {
+          ...uiStore.status,
+          settings: { ...uiStore.status.settings, stream_to_pc_enabled: false },
+        };
+      }
       if (closeModal) closeModal();
     };
     addEventListener("dnc_exit_capture", onExit);
@@ -346,21 +485,44 @@ const CaptureOverlayModal: FC<{ closeModal?: () => void }> = ({ closeModal }) =>
       alive = false;
       window.clearInterval(id);
       removeEventListener("dnc_exit_capture", onExit);
-      setCaptureOverlayOpen(false);
+      uiStore.lockModalOpen = false;
+      uiStore.closeLockModal = null;
+      setCaptureOverlayOpen(false).catch(() => {});
+      if (!uiStore.status?.settings?.stream_to_pc_enabled) {
+        releaseDeckInputLock();
+      }
     };
   }, [closeModal]);
 
+  const swallowButton = (e: any) => {
+    e?.preventDefault?.();
+    e?.stopPropagation?.();
+  };
+
   return (
     <Focusable
-      onOKButton={() => {}}
-      onCancelButton={() => {}}
-      onMenuButton={() => {}}
-      onSecondaryButton={() => {}}
-      onOptionsButton={() => {}}
+      autoFocus={true}
+      noFocusRing={true}
+      onButtonDown={swallowButton}
+      onButtonUp={swallowButton}
+      onOKButton={() => true}
+      onCancelButton={() => true}
+      onMenuButton={() => true}
+      onSecondaryButton={() => true}
+      onOptionsButton={() => true}
+      onGamepadDirection={() => true}
+      {...({
+        onMoveUp: () => true,
+        onMoveDown: () => true,
+        onMoveLeft: () => true,
+        onMoveRight: () => true,
+      } as any)}
+      onOKActionDescription={null}
+      onCancelActionDescription={null}
       style={{
         position: "fixed",
         inset: 0,
-        backgroundColor: "rgba(9, 13, 20, 0.96)",
+        backgroundColor: "rgba(9, 13, 20, 0.97)",
         color: "#e6edf3",
         display: "flex",
         flexDirection: "column",
@@ -371,62 +533,143 @@ const CaptureOverlayModal: FC<{ closeModal?: () => void }> = ({ closeModal }) =>
         textAlign: "center",
       }}
     >
-      <FaGamepad size={44} style={{ color: "#1a9fff", marginBottom: "14px" }} />
+      <FaGamepad size={48} style={{ color: "#1a9fff", marginBottom: "14px" }} />
       <div style={{ fontSize: "24px", fontWeight: 700, marginBottom: "8px" }}>
-        Streaming Controls to PC
+        Connected — Full PC Controller Mode
       </div>
-      <div style={{ fontSize: "14px", color: "#9db0c4", marginBottom: "22px" }}>
+      <div style={{ fontSize: "14px", color: "#9db0c4", marginBottom: "12px" }}>
         {status?.pc_connected
           ? `${status.pc_hostname || status.settings.pc_host} • ${status.tx_pps} Hz • ${
               status.pc_external_x360_suppressed
-                ? "UDP-Only (No Duplicate 360)"
+                ? "Augmented UDP Only"
                 : status.pc_vigem_plugged
                   ? `ViGEm Slot #${status.pc_vigem_serial}`
-                  : "Waiting for ViGEm"
+                  : "Full Controller Active"
             }`
-          : "Connecting to SteamControllerXInput PC..."}
+          : `Connecting to ${status?.settings?.pc_host || "PC"}...`}
       </div>
-      <div style={{ fontSize: "13px", color: "#7f92a6", marginBottom: "26px" }}>
-        Local Deck menu navigation is locked. Press <b>STEAM + •••</b> or tap below to exit.
+      <div style={{ fontSize: "13px", color: "#b6c5d6", marginBottom: "28px", maxWidth: "460px" }}>
+        All Steam Deck buttons are locked locally and sent only to your PC.
       </div>
       <div
-        onClick={() => closeModal && closeModal()}
+        onTouchEnd={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          onTouchDisconnect();
+        }}
+        onClick={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          onTouchDisconnect();
+        }}
         style={{
-          padding: "14px 32px",
-          borderRadius: "10px",
-          backgroundColor: "#1a9fff",
-          color: "#ffffff",
-          fontSize: "16px",
-          fontWeight: 600,
+          display: "flex",
+          alignItems: "center",
+          gap: "16px",
+          padding: "16px 26px",
+          borderRadius: "999px",
+          backgroundColor: "#142234",
+          border: "2px solid #1a9fff",
           cursor: "pointer",
+          marginBottom: "22px",
+          userSelect: "none",
         }}
       >
-        Tap to Exit Capture
+        <div
+          style={{
+            width: "54px",
+            height: "30px",
+            borderRadius: "15px",
+            backgroundColor: "#1a9fff",
+            position: "relative",
+          }}
+        >
+          <div
+            style={{
+              width: "24px",
+              height: "24px",
+              borderRadius: "50%",
+              backgroundColor: "#ffffff",
+              position: "absolute",
+              top: "3px",
+              right: "3px",
+            }}
+          />
+        </div>
+        <span style={{ fontSize: "17px", fontWeight: 700, color: "#ffffff" }}>
+          Connect: ON (Tap to Disconnect)
+        </span>
+      </div>
+      <div style={{ fontSize: "13px", color: "#7f92a6" }}>
+        Press <b>STEAM + •••</b> together or tap the switch above on the touchscreen to disconnect.
       </div>
     </Focusable>
   );
 };
 
 const Content: FC = () => {
-  const [status, setStatus] = useState<PluginStatus | null>(null);
-  const [discovered, setDiscovered] = useState<DiscoveredPc[]>([]);
+  const isQamVisible = typeof useQuickAccessVisible === "function" ? useQuickAccessVisible() : true;
+  const [status, setStatus] = useState<PluginStatus | null>(() => uiStore.status);
+  const [discovered, setDiscovered] = useState<DiscoveredPc[]>(() => uiStore.discovered);
   const [scanning, setScanning] = useState(false);
-  const [pcHostDraft, setPcHostDraft] = useState("");
-  const [selectedHostKey, setSelectedHostKey] = useState(CUSTOM_HOST_VALUE);
-  const [hostMsg, setHostMsg] = useState("");
-  const [hostInit, setHostInit] = useState(false);
+  const [pcHostDraft, setPcHostDraft] = useState<string>(() => uiStore.pcHostDraft);
+  const [selectedHostKey, setSelectedHostKey] = useState<string>(() => uiStore.selectedHostKey);
+  const [hostMsg, setHostMsg] = useState<string>(() => uiStore.hostMsg);
+  const draftTimerRef = useRef<number | null>(null);
+
+  const commitStatus = (next: PluginStatus | null) => {
+    uiStore.status = next;
+    setStatus(next);
+  };
+  const commitDiscovered = (next: DiscoveredPc[]) => {
+    uiStore.discovered = next;
+    setDiscovered(next);
+  };
+  const commitPcHostDraft = (next: string) => {
+    uiStore.pcHostDraft = next;
+    setPcHostDraft(next);
+  };
+  const commitSelectedHostKey = (next: string) => {
+    uiStore.selectedHostKey = next;
+    setSelectedHostKey(next);
+  };
+  const commitHostMsg = (next: string) => {
+    uiStore.hostMsg = next;
+    setHostMsg(next);
+  };
+
+  const applyStatusFromBackend = (next: PluginStatus | null | undefined) => {
+    if (!next || typeof next !== "object" || !next.settings || !next.profile) return;
+    commitStatus(next);
+    if (Array.isArray(next.discovered_pcs) && next.discovered_pcs.length > 0) {
+      commitDiscovered(mergeDiscovered(uiStore.discovered, next.discovered_pcs));
+    }
+    if (!uiStore.initialized) {
+      const saved = (next.settings.draft_pc_host || next.settings.pc_host || "").trim();
+      commitPcHostDraft(saved);
+      commitSelectedHostKey(saved || CUSTOM_HOST_VALUE);
+      uiStore.initialized = true;
+    }
+    if (next.settings.stream_to_pc_enabled) {
+      acquireDeckInputLock();
+      if (!uiStore.lockModalOpen) {
+        showModal(<FullControllerLockModal />);
+      }
+    } else {
+      releaseDeckInputLock();
+      if (uiStore.lockModalOpen && uiStore.closeLockModal) {
+        uiStore.closeLockModal();
+      }
+    }
+  };
 
   const refresh = async () => {
+    const epoch = uiStore.mutationEpoch;
     try {
-      const info = getRunningAppInfo();
-      await setAppState(info.appId, info.appName, false);
+      await syncRunningApp();
       const s = await getStatus();
-      setStatus(s);
-      if (!hostInit) {
-        const saved = s.settings.pc_host || "";
-        setPcHostDraft(saved);
-        if (saved) setSelectedHostKey(saved);
-        setHostInit(true);
+      if (uiStore.mutationEpoch === epoch) {
+        applyStatusFromBackend(s);
       }
     } catch {
       // ignore transient loader errors
@@ -434,15 +677,32 @@ const Content: FC = () => {
   };
 
   useEffect(() => {
-    refresh();
-    const id = window.setInterval(refresh, 1000);
-    return () => window.clearInterval(id);
-  }, [hostInit]);
+    if (isQamVisible) {
+      refresh();
+      const id = window.setInterval(refresh, 1000);
+      return () => window.clearInterval(id);
+    } else {
+      syncRunningApp();
+      const id = window.setInterval(syncRunningApp, 2500);
+      return () => window.clearInterval(id);
+    }
+  }, [isQamVisible]);
+
+  useEffect(() => {
+    return () => {
+      if (draftTimerRef.current !== null) {
+        window.clearTimeout(draftTimerRef.current);
+        draftTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const onPairUpdate = (p: PairingInfo) => {
       if (p?.state === "unpaired_by_pc") {
-        setHostMsg("PC unpaired this Deck — tap Pair & Connect to enter a new PIN.");
+        commitHostMsg("PC unpaired this Deck — toggle Connect to enter a new PIN.");
+      } else if (p?.state === "paired") {
+        refresh();
       }
     };
     addEventListener("dnc_pair_update", onPairUpdate);
@@ -464,13 +724,39 @@ const Content: FC = () => {
   const appId = status.running_app_id;
 
   const patchSettings = async (patch: Partial<PluginSettings>) => {
-    const next = await updateSettings(patch);
-    setStatus(next);
+    const epoch = ++uiStore.mutationEpoch;
+    if (uiStore.status) {
+      commitStatus({
+        ...uiStore.status,
+        settings: { ...uiStore.status.settings, ...patch },
+      });
+    }
+    try {
+      const next = await updateSettings(patch);
+      if (uiStore.mutationEpoch === epoch) {
+        applyStatusFromBackend(next);
+      }
+    } catch {
+      // ignore transient errors; next poll reconciles
+    }
   };
 
   const patchProfile = async (patch: Partial<AuxProfile>) => {
-    const next = await updateProfile(appId, patch);
-    setStatus(next);
+    const epoch = ++uiStore.mutationEpoch;
+    if (uiStore.status) {
+      commitStatus({
+        ...uiStore.status,
+        profile: { ...uiStore.status.profile, ...patch },
+      });
+    }
+    try {
+      const next = await updateProfile(appId, patch);
+      if (uiStore.mutationEpoch === epoch) {
+        applyStatusFromBackend(next);
+      }
+    } catch {
+      // ignore transient errors; next poll reconciles
+    }
   };
 
   // Merge saved hosts + discovered LAN PCs into a single dropdown
@@ -499,46 +785,66 @@ const Content: FC = () => {
     { data: CUSTOM_HOST_VALUE, label: "Custom IP / Hostname..." },
   ];
 
+  const matchedHostOption = hostMap.get(selectedHostKey.toLowerCase());
   const effectiveHost = (selectedHostKey === CUSTOM_HOST_VALUE ? pcHostDraft : selectedHostKey).trim();
   const savedEntry = (status.saved_hosts || []).find((h) => h.host.toLowerCase() === effectiveHost.toLowerCase());
   const isSelectedPaired = Boolean(savedEntry?.paired);
-  const isStreamingThisHost = s.stream_to_pc_enabled && s.pc_host.toLowerCase() === effectiveHost.toLowerCase();
 
   const onScanLan = async () => {
     setScanning(true);
-    setHostMsg("");
+    commitHostMsg("");
     try {
       const res = await discoverPcs();
       const list = res.pcs || [];
-      setDiscovered(list);
+      commitDiscovered(list);
+      if (res.status) {
+        applyStatusFromBackend(res.status);
+      }
       if (list.length === 0) {
-        setHostMsg("No PCs answered on UDP :41957 (you can enter IP manually).");
+        commitHostMsg("No PCs answered on UDP :41957 (you can enter IP manually).");
       } else if (list.length === 1 && !effectiveHost) {
-        setSelectedHostKey(list[0].ip);
-        setPcHostDraft(list[0].ip);
+        commitSelectedHostKey(list[0].ip);
+        commitPcHostDraft(list[0].ip);
+        patchSettings(
+          s.stream_to_pc_enabled
+            ? { draft_pc_host: list[0].ip }
+            : { draft_pc_host: list[0].ip, pc_host: list[0].ip },
+        );
       } else {
-        setHostMsg(`Found ${list.length} PC(s) on LAN.`);
+        commitHostMsg(`Found ${list.length} PC(s) on LAN.`);
       }
     } finally {
       setScanning(false);
     }
   };
 
-  const onConnectOrPair = async () => {
-    const target = effectiveHost;
-    if (!target) {
-      setHostMsg("Select a PC or enter an IP / hostname first.");
-      return;
-    }
-    setHostMsg("");
-    const res = await connectHost(target, s.pc_port || 41957);
-    if (!res.ok) {
-      setHostMsg(res.error || "Could not connect.");
-      return;
-    }
-    if (res.status) setStatus(res.status);
-    if (res.needs_pin && res.pairing) {
-      showModal(<PinPairingModal host={target} port={s.pc_port || 41957} initial={res.pairing} />);
+  const onToggleConnect = async (wantConnect: boolean) => {
+    if (wantConnect) {
+      const target = effectiveHost;
+      if (!target) {
+        commitHostMsg("Select a PC or enter an IP / hostname first.");
+        return;
+      }
+      commitHostMsg("");
+      const epoch = ++uiStore.mutationEpoch;
+      const res = await connectHost(target, s.pc_port || 41957);
+      if (!res.ok) {
+        commitHostMsg(res.error || "Could not connect.");
+        return;
+      }
+      if (res.status && uiStore.mutationEpoch === epoch) {
+        applyStatusFromBackend(res.status);
+      }
+      if (res.needs_pin && res.pairing) {
+        showModal(<PinPairingModal host={target} port={s.pc_port || 41957} initial={res.pairing} />);
+      }
+    } else {
+      const epoch = ++uiStore.mutationEpoch;
+      releaseDeckInputLock();
+      const next = await disconnectHost();
+      if (uiStore.mutationEpoch === epoch) {
+        applyStatusFromBackend(next);
+      }
     }
   };
 
@@ -562,10 +868,19 @@ const Content: FC = () => {
             <div>
               <b>Active Game:</b> {status.running_app_name || "None (SteamOS Home)"}
             </div>
-            {status.streamer_active && (
+            {s.stream_to_pc_enabled && (
+              <div style={{ color: "#1a9fff", marginTop: "3px" }}>
+                <b>Full PC Controller Active</b> — Local Deck buttons locked (STEAM + ••• or touch to exit)
+              </div>
+            )}
+            {!s.stream_to_pc_enabled && status.streamer_active && (
               <div style={{ color: "#4cc38a", marginTop: "3px" }}>
-                <b>{status.streamer_name} Active</b> — PC Xbox 360{" "}
-                {s.pc_xinput_mode === "always_x360" ? "forced on" : "auto-suppressed (UDP-only)"}
+                <b>{status.streamer_name} Active</b> —{" "}
+                {status.auto_forwarding_active
+                  ? "Forwarding Extra UDP Only"
+                  : s.auto_stream_with_moonlight
+                    ? "Waiting for paired PC"
+                    : "Auto-forward disabled"}
               </div>
             )}
             {status.uhid_error && (
@@ -581,13 +896,18 @@ const Content: FC = () => {
           <DropdownItem
             label="Target PC Host"
             rgOptions={hostOptions}
-            selectedOption={hostMap.has(selectedHostKey.toLowerCase()) ? selectedHostKey : CUSTOM_HOST_VALUE}
+            selectedOption={matchedHostOption ? matchedHostOption.value : CUSTOM_HOST_VALUE}
             onChange={(o) => {
               const val = String(o.data);
-              setSelectedHostKey(val);
+              commitSelectedHostKey(val);
               if (val !== CUSTOM_HOST_VALUE) {
-                setPcHostDraft(val);
-                setHostMsg("");
+                if (draftTimerRef.current !== null) {
+                  window.clearTimeout(draftTimerRef.current);
+                  draftTimerRef.current = null;
+                }
+                commitPcHostDraft(val);
+                commitHostMsg("");
+                patchSettings(s.stream_to_pc_enabled ? { draft_pc_host: val } : { draft_pc_host: val, pc_host: val });
               }
             }}
           />
@@ -604,8 +924,18 @@ const Content: FC = () => {
             label="PC IP or Hostname"
             value={pcHostDraft}
             onChange={(e) => {
-              setPcHostDraft(e.target.value);
-              setSelectedHostKey(CUSTOM_HOST_VALUE);
+              const val = e.target.value;
+              commitPcHostDraft(val);
+              commitSelectedHostKey(CUSTOM_HOST_VALUE);
+              if (draftTimerRef.current !== null) {
+                window.clearTimeout(draftTimerRef.current);
+              }
+              draftTimerRef.current = window.setTimeout(() => {
+                draftTimerRef.current = null;
+                const trimmed = val.trim();
+                const streaming = Boolean(uiStore.status?.settings?.stream_to_pc_enabled);
+                patchSettings(streaming ? { draft_pc_host: trimmed } : { draft_pc_host: trimmed, pc_host: trimmed });
+              }, 350);
             }}
           />
         </PanelSectionRow>
@@ -617,50 +947,35 @@ const Content: FC = () => {
         )}
 
         <PanelSectionRow>
-          {isStreamingThisHost ? (
-            <ButtonItem
-              layout="below"
-              description={
-                status.pc_connected
-                  ? `${status.pc_hostname} • ${status.tx_pps} Hz • ${
-                      status.pc_external_x360_suppressed
-                        ? "Augmented UDP Only"
-                        : status.pc_vigem_plugged
-                          ? `Steam Deck (Xinput) #${status.pc_vigem_serial}`
-                          : "Connected"
-                    }`
-                  : "Waiting for PC response..."
-              }
-              onClick={async () => {
-                const next = await disconnectHost();
-                setStatus(next);
-              }}
-            >
-              Disconnect from {status.pc_hostname || effectiveHost}
-            </ButtonItem>
-          ) : (
-            <ButtonItem
-              layout="below"
-              description={
-                isSelectedPaired
-                  ? "Already paired with this PC"
-                  : "Shows a 4-digit PIN to enter in the PC system tray"
-              }
-              onClick={onConnectOrPair}
-            >
-              {isSelectedPaired ? `Connect to ${savedEntry?.hostname || effectiveHost}` : "Pair & Connect (Show PIN)"}
-            </ButtonItem>
-          )}
+          <ToggleField
+            label="Connect (Full PC Controller)"
+            description={
+              s.stream_to_pc_enabled
+                ? status.pc_connected
+                  ? `Connected to ${status.pc_hostname || s.pc_host} (${status.tx_pps} Hz) • STEAM + ••• or touch to disconnect`
+                  : `Connecting to ${s.pc_host}... • STEAM + ••• or touch to disconnect`
+                : status.auto_forwarding_active
+                  ? `Auto-forwarding extras to ${status.pc_hostname || s.pc_host} (${status.streamer_name} handles XInput)`
+                  : isSelectedPaired
+                    ? `Locks local Deck buttons & emulates full controller on ${savedEntry?.hostname || effectiveHost}`
+                    : "First connect shows a 4-digit PIN to enter in the PC system tray"
+            }
+            checked={Boolean(s.stream_to_pc_enabled)}
+            onChange={onToggleConnect}
+          />
         </PanelSectionRow>
 
-        {savedEntry && (
+        {savedEntry && !s.stream_to_pc_enabled && (
           <PanelSectionRow>
             <ButtonItem
               layout="below"
               onClick={async () => {
+                const epoch = ++uiStore.mutationEpoch;
                 const next = await forgetHost(savedEntry.host);
-                setStatus(next);
-                setHostMsg(`Forgot ${savedEntry.hostname}.`);
+                if (uiStore.mutationEpoch === epoch) {
+                  applyStatusFromBackend(next);
+                }
+                commitHostMsg(`Forgot ${savedEntry.hostname}.`);
               }}
             >
               Forget / Unpair {savedEntry.hostname}
@@ -670,23 +985,10 @@ const Content: FC = () => {
 
         <PanelSectionRow>
           <ToggleField
-            label="Auto-Stream w/ Moonlight / Artemis"
-            description="Auto-connect paired PC when a game stream launches"
+            label="Auto-Forward Extras (Steam Play / Moonlight)"
+            description="Forwards extra UDP axes/buttons automatically while streaming app handles XInput"
             checked={s.auto_stream_with_moonlight}
             onChange={(v) => patchSettings({ auto_stream_with_moonlight: v })}
-          />
-        </PanelSectionRow>
-
-        <PanelSectionRow>
-          <DropdownItem
-            label="PC Xbox 360 Mode"
-            rgOptions={XINPUT_MODE_OPTIONS}
-            selectedOption={s.pc_xinput_mode}
-            onChange={(o) =>
-              patchSettings({
-                pc_xinput_mode: o.data as "auto" | "udp_only" | "always_x360",
-              })
-            }
           />
         </PanelSectionRow>
 
@@ -706,21 +1008,6 @@ const Content: FC = () => {
             checked={s.stream_qam_button}
             onChange={(v) => patchSettings({ stream_qam_button: v })}
           />
-        </PanelSectionRow>
-
-        <PanelSectionRow>
-          <ButtonItem
-            layout="below"
-            disabled={status.streamer_active}
-            description={
-              status.streamer_active
-                ? `${status.streamer_name} is running — local input lock disabled`
-                : "Prevent button presses from navigating SteamOS menus"
-            }
-            onClick={() => showModal(<CaptureOverlayModal />)}
-          >
-            Lock Local Deck Inputs (Overlay)
-          </ButtonItem>
         </PanelSectionRow>
       </PanelSection>
 
@@ -884,8 +1171,11 @@ const Content: FC = () => {
           <ButtonItem
             layout="below"
             onClick={async () => {
+              const epoch = ++uiStore.mutationEpoch;
               const next = await resetProfile(appId);
-              setStatus(next);
+              if (uiStore.mutationEpoch === epoch) {
+                applyStatusFromBackend(next);
+              }
             }}
           >
             Reset Profile Defaults
@@ -930,10 +1220,44 @@ const Content: FC = () => {
   );
 };
 
-export default definePlugin(() => ({
-  name: "DeckyNetController",
-  titleView: <div className={staticClasses.Title}>DeckyNetController</div>,
-  content: <Content />,
-  icon: <FaGamepad />,
-  onDismount() {},
-}));
+export default definePlugin(() => {
+  const unregs: Array<{ unregister?: () => void } | undefined> = [];
+  try {
+    const streaming = (window as any).SteamClient?.Streaming;
+    if (streaming?.RegisterForStreamingClientStarted) {
+      unregs.push(
+        streaming.RegisterForStreamingClientStarted(() => {
+          uiStore.remotePlayActive = true;
+          syncRunningApp();
+        }),
+      );
+    }
+    if (streaming?.RegisterForStreamingClientFinished) {
+      unregs.push(
+        streaming.RegisterForStreamingClientFinished(() => {
+          uiStore.remotePlayActive = false;
+          syncRunningApp();
+        }),
+      );
+    }
+  } catch {
+    // ignore outside SteamOS GamepadUI
+  }
+  return {
+    name: "DeckyNetController",
+    titleView: <div className={staticClasses.Title}>DeckyNetController</div>,
+    alwaysRender: true,
+    content: <Content />,
+    icon: <FaGamepad />,
+    onDismount() {
+      releaseDeckInputLock();
+      for (const h of unregs) {
+        try {
+          h?.unregister?.();
+        } catch {
+          // ignore
+        }
+      }
+    },
+  };
+});

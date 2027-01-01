@@ -8,7 +8,7 @@ import os
 import sys
 import threading
 import time
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 _PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 _PY_MODULES = os.path.join(_PLUGIN_DIR, "py_modules")
@@ -51,6 +51,8 @@ class Plugin:
         self._overlay_open: bool = False
         self._capture_open: bool = False
         self._exit_chord_latched: bool = False
+        self._remote_play_active: bool = False
+        self._discovered_pcs: List[Dict[str, Any]] = []
 
         self._hid_hz: int = 0
         self._hid_win_cnt: int = 0
@@ -109,11 +111,14 @@ class Plugin:
                     app_id = self._running_app_id
                     overlay_open = self._overlay_open
                     capture_open = self._capture_open
+                    remote_play_active = self._remote_play_active
+                    manual_connect = bool(settings.get("stream_to_pc_enabled", False))
                     profile = self._store.get_profile(app_id)
                     pair_key = self._store.get_host_pair_key(str(settings.get("pc_host", "")))
 
                 self._hid.set_allow_haptics(bool(settings.get("enable_haptics", True)))
-                streamer_active, _ = self._streamers.poll()
+                proc_active, _ = self._streamers.poll()
+                streamer_active = proc_active or remote_play_active
 
                 want_uhid = bool(settings.get("local_aux_enabled", True)) and (
                     not bool(settings.get("only_plug_in_game", True))
@@ -131,18 +136,27 @@ class Plugin:
                     self._hid_win_cnt += 1
                     self._battery_pct = st.battery_pct
 
-                    if capture_open:
+                    if manual_connect or capture_open:
                         chord = is_exit_capture_chord(st.buttons)
                         if chord and not self._exit_chord_latched:
                             self._exit_chord_latched = True
+                            with self._lock:
+                                self._capture_open = False
+                                self._store.apply_settings({"stream_to_pc_enabled": False})
+                            settings["stream_to_pc_enabled"] = False
+                            manual_connect = False
+                            self._udp.stop_pc_stream()
+                            if bool(settings.get("enable_haptics", True)):
+                                self._hid.send_haptic(2, 2, 0)
                             self._emit_event("dnc_exit_capture")
+                            logger.info("Disconnected full controller mode via STEAM + QAM chord")
                         elif not chord:
                             self._exit_chord_latched = False
                     else:
                         self._exit_chord_latched = False
 
                     if self._uhid.is_plugged:
-                        self._uhid.update(st, profile, muted=(overlay_open or capture_open))
+                        self._uhid.update(st, profile, muted=(overlay_open or capture_open or manual_connect))
 
                 if (now - self._hid_win_t) >= 1.0:
                     self._hid_hz = int(round(self._hid_win_cnt / (now - self._hid_win_t)))
@@ -186,7 +200,14 @@ class Plugin:
             profile = self._store.get_profile(app_id)
             saved_hosts = self._store.list_public_hosts()
             capture_open = self._capture_open
-        streamer_active, streamer_name = self._streamers.poll()
+            remote_play_active = self._remote_play_active
+            discovered_pcs = [
+                dict(d, is_paired=(self._store.get_host_pair_key(str(d.get("ip", ""))) is not None))
+                for d in self._discovered_pcs
+            ]
+        proc_active, proc_name = self._streamers.poll()
+        streamer_active = proc_active or remote_play_active
+        streamer_name = proc_name if proc_active else ("Steam Remote Play" if remote_play_active else "")
         return {
             "hid_open": self._hid.is_open,
             "hid_path": self._hid.device_path or "",
@@ -211,10 +232,12 @@ class Plugin:
             "pc_is_paired": self._udp.pc_is_paired,
             "needs_pairing": self._udp.needs_pairing,
             "tx_pps": self._udp.tx_pps,
+            "auto_forwarding_active": bool(self._udp.auto_forwarding_active),
             "capture_open": capture_open,
             "device_id": f"{self._udp.device_id:08X}",
             "device_name": self._udp.device_name,
             "saved_hosts": saved_hosts,
+            "discovered_pcs": discovered_pcs,
             "pairing": self._udp.get_pairing_status(),
             "settings": settings,
             "profile": profile,
@@ -235,11 +258,18 @@ class Plugin:
             self._store.reset_profile(app_id)
         return await self.get_status()
 
-    async def set_app_state(self, app_id: str, app_name: str, overlay_open: bool) -> bool:
+    async def set_app_state(
+        self,
+        app_id: str,
+        app_name: str,
+        overlay_open: bool,
+        remote_play_active: bool = False,
+    ) -> bool:
         with self._lock:
             self._running_app_id = str(app_id or "")
             self._running_app_name = str(app_name or "")
             self._overlay_open = bool(overlay_open)
+            self._remote_play_active = bool(remote_play_active)
         return True
 
     async def set_capture_overlay_open(self, is_open: bool) -> bool:
@@ -252,7 +282,13 @@ class Plugin:
         port = int(self._store.settings.get("pc_port", 41957))
         loop = asyncio.get_running_loop()
         pcs = await loop.run_in_executor(None, discover_pcs, port, 0.9)
-        return {"pcs": pcs}
+        with self._lock:
+            pcs = [
+                dict(d, is_paired=(self._store.get_host_pair_key(str(d.get("ip", ""))) is not None))
+                for d in pcs
+            ]
+            self._discovered_pcs = list(pcs)
+        return {"pcs": pcs, "status": await self.get_status()}
 
     async def connect_host(self, host: str, port: int = 41957) -> Dict[str, Any]:
         h = str(host or "").strip()

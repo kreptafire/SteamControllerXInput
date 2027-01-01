@@ -16,6 +16,7 @@ _STREAMER_PATTERNS: tuple[tuple[str, str], ...] = (
     ("moonlight", "Moonlight"),
     ("vibemis", "Vibemis"),
     ("streaming_client", "Steam Remote Play"),
+    ("steamlink", "Steam Link"),
 )
 
 
