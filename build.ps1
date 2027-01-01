@@ -13,6 +13,7 @@ Write-Host "[1/2] Building sc_xinput_bridge.exe..."
     "$root\src\multi_device.cs" `
     "$root\src\deck_pairing.cs" `
     "$root\src\virtual_steam_deck_usbip.cs" `
+    "$root\src\virtual_aux_joystick_usbip.cs" `
     "$root\src\remote_touch_injector.cs" `
     "$root\src\steam_vdf.cs" `
     "$root\src\profile_model.cs" `

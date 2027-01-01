@@ -20,6 +20,8 @@ namespace SCXInputBridge
         public long PairedUtcUnix;
         public uint LastAcceptedSeq32;
         public bool HasSeq;
+        public HMACSHA256 CachedHmac;
+        public readonly object HmacLock = new object();
     }
 
     internal sealed class PendingPairSnapshot
@@ -46,6 +48,7 @@ namespace SCXInputBridge
         public const byte ReplyFlagPinRequired = 0x01;
         public const byte ReplyFlagExternalX360Suppressed = 0x02;
         public const byte ReplyFlagIsPaired = 0x04;
+        public const byte ReplyFlagWantRawNeptune = 0x08;
 
         public const uint UnpairedReasonNotPaired = 1;
         public const uint UnpairedReasonInvalidMac = 2;
@@ -628,25 +631,28 @@ namespace SCXInputBridge
             deviceId = BitConverter.ToUInt32(data, len - 12);
             ulong gotTag = BitConverter.ToUInt64(data, len - 8);
 
-            byte[] keyCopy;
+            PairedDeckInfo info;
             lock (_lock)
             {
-                PairedDeckInfo info;
                 if (!_paired.TryGetValue(deviceId, out info))
                 {
                     notPaired = true;
                     return false;
                 }
-                keyCopy = info.PairKey;
             }
 
-            byte[] mac = ComputeHmacSha256(keyCopy, data, 0, len - 8);
+            byte[] mac;
+            lock (info.HmacLock)
+            {
+                if (info.CachedHmac == null)
+                    info.CachedHmac = new HMACSHA256(info.PairKey);
+                mac = info.CachedHmac.ComputeHash(data, 0, len - 8);
+            }
             ulong expectedTag = BitConverter.ToUInt64(mac, 0);
             if (expectedTag != gotTag) return false;
 
             lock (_lock)
             {
-                PairedDeckInfo info;
                 if (!_paired.TryGetValue(deviceId, out info)) { notPaired = true; return false; }
                 // Replay protection (allow modest out-of-order window of 256 frames)
                 if (info.HasSeq)

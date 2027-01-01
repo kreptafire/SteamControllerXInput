@@ -479,7 +479,7 @@ input[type=range]::-webkit-slider-thumb {
       <button class="tab" data-ptab="Keyboard" onclick="setPickerTab('Keyboard')">Keyboard</button>
       <button class="tab" data-ptab="Mouse" onclick="setPickerTab('Mouse')">Mouse</button>
       <button class="tab" data-ptab="ActionSet" onclick="setPickerTab('ActionSet')">Action Sets</button>
-      <button class="tab" data-ptab="UdpPlugin" onclick="setPickerTab('UdpPlugin')" style="color:var(--udp)">UDP (Plugin)</button>
+      <button class="tab" data-ptab="UdpPlugin" onclick="setPickerTab('UdpPlugin')" style="color:var(--udp)">Aux Controller</button>
     </div>
     <div class="picker-body" id="pickerBody"></div>
     <div class="picker-foot">
@@ -546,9 +546,11 @@ function renderDeviceStrip() {
   devs.forEach(function(d) {
     var active = (APP.selectedDeviceId === d.deviceId);
     var dotCol = !d.connected ? '#64748b' : (d.nativeSteamInput ? '#f59e0b' : (d.vigemSuppressedByExternal ? '#38bdf8' : (d.desktopActiveNow ? '#8b5cf6' : '#34d399')));
-    var badge = !d.connected ? 'Sleeping' : (d.nativeSteamInput ? 'Native Steam Input' : (d.vigemSuppressedByExternal ? 'UDP Only' : (d.vigemPlugged ? ('ViGEm #' + d.vigemSerial) : 'Connecting')));
+    var badge = !d.connected ? 'Sleeping' : (d.nativeSteamInput ? 'Native Steam Input' : (d.vigemSuppressedByExternal ? 'Streaming Aux' : (d.vigemPlugged ? ('ViGEm #' + d.vigemSerial) : 'Connecting')));
+    if (d.connected && d.auxJoystickActive) badge += ' + Aux HID';
     var batt = (d.batteryPct >= 1 && d.batteryPct <= 100) ? (' • ' + d.batteryPct + '%') : '';
-    html += '<button class="pill ' + (active ? 'active' : '') + '" style="display:inline-flex;align-items:center;gap:6px;padding:4px 11px;font-size:12px" onclick="selectControllerTarget(\'' + esc(d.deviceId) + '\',\'' + esc(d.kind) + '\')">' +
+    var titleAttr = d.steamFilterSummary ? (' title="' + esc(d.steamFilterSummary) + '"') : '';
+    html += '<button class="pill ' + (active ? 'active' : '') + '"' + titleAttr + ' style="display:inline-flex;align-items:center;gap:6px;padding:4px 11px;font-size:12px" onclick="selectControllerTarget(\'' + esc(d.deviceId) + '\',\'' + esc(d.kind) + '\')">' +
       '<span style="width:7px;height:7px;border-radius:50%;background:' + dotCol + ';display:inline-block"></span>' +
       '<span>' + esc(d.displayName) + '</span>' +
       '<span style="color:var(--muted);font-size:10.5px">' + esc(d.transport + batt + ' • ' + badge) + '</span></button>';
@@ -639,9 +641,80 @@ function curSet() {
   return APP.activeProfile.actionSets[APP.setIdx];
 }
 
+var AUX_AXIS_LABELS = {
+  None:'None',
+  X:'Left Pad X (Aux X)',
+  Y:'Left Pad Y (Aux Y)',
+  Z:'Right Pad X (Aux Z)',
+  Rx:'Right Pad Y (Aux Rx)',
+  Ry:'Gyro Axis 1 - Pitch (Aux Ry)',
+  Rz:'Gyro Axis 2 - Yaw/Roll (Aux Rz)',
+  Slider:'Left Force / Trigger (Aux Slider)',
+  Dial:'Right Force / Trigger (Aux Dial)'
+};
+var AUX_STYLE_LABELS = {
+  SpringCenter:'Spring Center (Joystick)',
+  HoldRelative:'Hold Position (Relative)',
+  HoldAbsolute:'Hold Position (Absolute)',
+  ClickGrid3x3:'3x3 Click Grid (9 Buttons)',
+  TouchGrid3x3:'3x3 Touch Grid (9 Buttons)'
+};
+function auxBtnLabel(btn) {
+  var map = {
+    1:'L4 (Aux 1)', 2:'R4 (Aux 2)', 3:'L5 (Aux 3)', 4:'R5 (Aux 4)',
+    5:'Left Pad Click (Aux 5)', 6:'Right Pad Click (Aux 6)',
+    7:'Left Pad Touch (Aux 7)', 8:'Right Pad Touch (Aux 8)',
+    9:'Left Stick Touch (Aux 9)', 10:'Right Stick Touch (Aux 10)',
+    11:'Left Grip Touch (Aux 11)', 12:'Right Grip Touch (Aux 12)',
+    13:'STEAM (Aux 13)', 14:'QAM (Aux 14)',
+    15:'L2 Full Pull (Aux 15)', 16:'R2 Full Pull (Aux 16)',
+    35:'Left Pad Up (Aux 35)', 36:'Left Pad Down (Aux 36)',
+    37:'Left Pad Left (Aux 37)', 38:'Left Pad Right (Aux 38)',
+    39:'Right Pad Up (Aux 39)', 40:'Right Pad Down (Aux 40)',
+    41:'Right Pad Left (Aux 41)', 42:'Right Pad Right (Aux 42)',
+    43:'A (Aux 43)', 44:'B (Aux 44)', 45:'X (Aux 45)', 46:'Y (Aux 46)',
+    47:'L1 (Aux 47)', 48:'R1 (Aux 48)', 49:'View (Aux 49)', 50:'Menu (Aux 50)',
+    51:'L3 (Aux 51)', 52:'R3 (Aux 52)',
+    53:'D-Pad Up (Aux 53)', 54:'D-Pad Down (Aux 54)',
+    55:'D-Pad Left (Aux 55)', 56:'D-Pad Right (Aux 56)'
+  };
+  if (map[btn]) return map[btn];
+  if (btn >= 17 && btn <= 25) return 'Left Pad Grid ' + (btn - 16) + ' (Aux ' + btn + ')';
+  if (btn >= 26 && btn <= 34) return 'Right Pad Grid ' + (btn - 25) + ' (Aux ' + btn + ')';
+  if (btn >= 57 && btn <= 64) return 'Aux Custom ' + (btn - 56) + ' (Aux ' + btn + ')';
+  return btn > 0 ? ('Aux Button ' + btn) : 'Aux (Auto)';
+}
+function defaultAuxBtnForTitle(label) {
+  var s = (label || '').toLowerCase();
+  if (s.indexOf('l4') >= 0) return 1;
+  if (s.indexOf('r4') >= 0) return 2;
+  if (s.indexOf('l5') >= 0) return 3;
+  if (s.indexOf('r5') >= 0) return 4;
+  if (s.indexOf('left') >= 0 && s.indexOf('pad') >= 0 && s.indexOf('click') >= 0) return 5;
+  if (s.indexOf('right') >= 0 && s.indexOf('pad') >= 0 && s.indexOf('click') >= 0) return 6;
+  if (s.indexOf('left') >= 0 && s.indexOf('pad') >= 0 && s.indexOf('touch') >= 0) return 7;
+  if (s.indexOf('right') >= 0 && s.indexOf('pad') >= 0 && s.indexOf('touch') >= 0) return 8;
+  if (s.indexOf('left') >= 0 && s.indexOf('stick') >= 0 && s.indexOf('touch') >= 0) return 9;
+  if (s.indexOf('right') >= 0 && s.indexOf('stick') >= 0 && s.indexOf('touch') >= 0) return 10;
+  if (s.indexOf('left grip') >= 0) return 11;
+  if (s.indexOf('right grip') >= 0) return 12;
+  if (s.indexOf('steam') >= 0) return 13;
+  if (s.indexOf('qam') >= 0) return 14;
+  return 0;
+}
+function auxAxisSelect(cur, onExpr, allowNone) {
+  var keys = allowNone ? ['None','X','Y','Z','Rx','Ry','Rz','Slider','Dial'] : ['X','Y','Z','Rx','Ry','Rz','Slider','Dial'];
+  var html = '<select class="os-select" onchange="' + onExpr + '">';
+  keys.forEach(function(k) {
+    html += '<option value="' + k + '"' + (cur === k ? ' selected' : '') + '>' + esc(AUX_AXIS_LABELS[k] || k) + '</option>';
+  });
+  return html + '</select>';
+}
+
 function targetLabel(t) {
   if (!t || t.kind === 'None') return 'None';
-  if (t.kind === 'UdpPlugin') return 'UDP (Plugin)';
+  if (t.kind === 'AuxButton') return auxBtnLabel(t.auxButton || 0);
+  if (t.kind === 'UdpPlugin') return 'Aux (Auto)';
   if (t.kind === 'Gamepad') return t.gamepad === 'None' ? 'None' : ('GP ' + t.gamepad);
   if (t.kind === 'Mouse') return t.mouse === 'None' ? 'None' : ('Mouse ' + t.mouse.replace('Click',' Click'));
   if (t.kind === 'ActionSet') return 'Set: ' + (t.actionSetName || '?') + (t.actionSetHold ? ' (Hold)' : '');
@@ -663,7 +736,7 @@ function bindingSummary(b) {
   var t = b.activators[0].target;
   var txt = targetLabel(t);
   if (b.activators.length > 1) txt += ' (+' + (b.activators.length - 1) + ')';
-  return { text: txt, cls: (t.kind === 'UdpPlugin' ? 'udp' : (t.kind === 'None' ? 'empty' : '')) };
+  return { text: txt, cls: ((t.kind === 'UdpPlugin' || t.kind === 'AuxButton') ? 'udp' : (t.kind === 'None' ? 'empty' : '')) };
 }
 
 function cloneObj(o) { return JSON.parse(JSON.stringify(o)); }
@@ -715,10 +788,10 @@ async function refreshState() {
     else if (connCount === 0) { txt.textContent = 'Controllers Sleeping • XInput Off'; }
     else {
       var first = devs.find(function(d) { return d.connected; });
-      if (first && first.nativeSteamInput) { dot.classList.add('yield'); txt.textContent = first.displayName + ' • Native Steam Input'; }
-      else if (first && first.vigemSuppressedByExternal) { dot.classList.add('desk'); txt.textContent = first.displayName + ' • UDP Only'; }
-      else if (first && first.desktopActiveNow) { dot.classList.add('desk'); txt.textContent = first.displayName + ' • Desktop'; }
-      else { dot.classList.add('on'); txt.textContent = (first ? first.displayName : s.hidPidLabel) + (first && first.batteryPct <= 100 ? ' • ' + first.batteryPct + '%' : ''); }
+      if (first && first.nativeSteamInput) { dot.classList.add('yield'); txt.textContent = first.displayName + ' • Steam Input' + (first.auxJoystickActive ? ' + Aux HID' : ''); }
+      else if (first && first.vigemSuppressedByExternal) { dot.classList.add('desk'); txt.textContent = first.displayName + ' • Streaming Aux' + (first.auxJoystickActive ? ' HID' : ''); }
+      else if (first && first.desktopActiveNow) { dot.classList.add('desk'); txt.textContent = first.displayName + ' • Desktop' + (first.auxJoystickActive ? ' + Aux' : ''); }
+      else { dot.classList.add('on'); txt.textContent = (first ? first.displayName : s.hidPidLabel) + (first && first.auxJoystickActive ? ' + Aux HID' : '') + (first && first.batteryPct <= 100 ? ' • ' + first.batteryPct + '%' : ''); }
     }
     document.getElementById('footProfile').textContent = (APP.activeProfile ? APP.activeProfile.name : s.activeProfileName) + ' [' + (APP.activeProfile && APP.activeProfile.actionSets[APP.setIdx] ? APP.activeProfile.actionSets[APP.setIdx].name : 'Default') + ']';
     document.getElementById('footPerf').textContent = connCount > 0 ? (s.hidHz + ' Hz • ' + s.latAvgUs + ' us') : 'Waiting for controller';
@@ -819,17 +892,17 @@ function renderSummary() {
 
   q += '<div class="os-row"><div class="os-glyph">' + glyphImg('RPad') + '</div>' +
        '<div class="os-row-label">Right Trackpad Behavior</div>' +
-       enumSelect(['AsMouse','AsJoystick','DPad','ScrollWheel','ButtonPad','Disabled','UdpPlugin'], s.rightPad.mode, function(v) { return 'setPadMode(\'rightPad\',\'' + v + '\')'; }) +
+       enumSelect(['AsMouse','AsJoystick','DPad','ScrollWheel','ButtonPad','Disabled','AuxJoystick'], s.rightPad.mode, function(v) { return 'setPadMode(\'rightPad\',\'' + v + '\')'; }) +
        '<button class="btn btn-sm btn-icon" onclick="openPadSettings(\'rightPad\')">&#9881;</button></div>';
 
   q += '<div class="os-row"><div class="os-glyph">' + glyphImg('LPad') + '</div>' +
        '<div class="os-row-label">Left Trackpad Behavior</div>' +
-       enumSelect(['AsMouse','AsJoystick','DPad','ScrollWheel','ButtonPad','Disabled','UdpPlugin'], s.leftPad.mode, function(v) { return 'setPadMode(\'leftPad\',\'' + v + '\')'; }) +
+       enumSelect(['AsMouse','AsJoystick','DPad','ScrollWheel','ButtonPad','Disabled','AuxJoystick'], s.leftPad.mode, function(v) { return 'setPadMode(\'leftPad\',\'' + v + '\')'; }) +
        '<button class="btn btn-sm btn-icon" onclick="openPadSettings(\'leftPad\')">&#9881;</button></div>';
 
   q += '<div class="os-row"><div class="os-glyph">' + glyphImg('Gyro') + '</div>' +
        '<div class="os-row-label">Gyro Behavior</div>' +
-       enumSelect(['Off','AsMouse','AsJoystickRight','AsJoystickLeft','UdpPlugin'], s.gyro.mode, function(v) { return 'setGyroMode(\'' + v + '\')'; }) +
+       enumSelect(['Off','AsMouse','AsJoystickRight','AsJoystickLeft','AuxJoystick'], s.gyro.mode, function(v) { return 'setGyroMode(\'' + v + '\')'; }) +
        '<button class="btn btn-sm btn-icon" onclick="APP.editCat=\'Gyro\';showView(\'edit\')">&#9881;</button></div>';
 
   document.getElementById('sumQuickSettings').innerHTML = q;
@@ -838,7 +911,8 @@ function renderSummary() {
 function prettyMode(v) {
   return {
     AsMouse:'As Mouse', AsJoystick:'As Joystick', DPad:'Directional Pad', ScrollWheel:'Scroll Wheel',
-    ButtonPad:'Button Pad', Disabled:'None', UdpPlugin:'UDP (Plugin)', JoystickMove:'Joystick',
+    ButtonPad:'Button Pad', Disabled:'None', UdpPlugin:'Aux (Auto)', AuxJoystick:'Aux Joystick Axis',
+    AuxAxis:'Aux Axis', JoystickMove:'Joystick',
     Off:'Off', AsJoystickRight:'As Joystick (Right)', AsJoystickLeft:'As Joystick (Left)',
     LeftTrigger:'Analog Left Trigger', RightTrigger:'Analog Right Trigger'
   }[v] || v;
@@ -961,7 +1035,10 @@ function triggerBlock(key, title, g, tc) {
   return '<div class="card-group"><div class="card-group-head"><div class="card-group-title">' + glyphImg(g) + title + '</div>' +
     '<button class="btn btn-sm" onclick="openTriggerSettings(\'' + key + '\')">&#9881; Trigger Settings</button></div>' +
     '<div class="os-list">' +
-    '<div class="os-row"><div class="os-row-label">Analog Output</div>' + enumSelect(['LeftTrigger','RightTrigger','Off','UdpPlugin'], tc.analogMode, function(v) { return 'curSet().' + key + '.analogMode=\'' + v + '\';markDirty();saveActiveProfile(true);renderEdit()'; }) + '</div>' +
+    '<div class="os-row"><div class="os-row-label">Analog Output</div>' + enumSelect(['LeftTrigger','RightTrigger','Off','AuxAxis'], tc.analogMode, function(v) { return 'curSet().' + key + '.analogMode=\'' + v + '\';markDirty();saveActiveProfile(true);renderEdit()'; }) + '</div>' +
+    ((tc.analogMode === 'AuxAxis' || tc.analogMode === 'UdpPlugin') ? (
+      '<div class="os-row"><div class="os-row-label">Aux Axis</div>' + auxAxisSelect(tc.auxAxis || (key === 'rightTrigger' ? 'Dial' : 'Slider'), 'curSet().' + key + '.auxAxis=this.value;markDirty();saveActiveProfile(true)', false) + '</div>'
+    ) : '') +
     cmdRowHtml(g, 'Full Pull', 'Click detent (' + tc.fullPullStyle + ')', tc.fullPull, key + '.fullPull') +
     cmdRowHtml(g, 'Soft Pull', 'Threshold ' + Math.round(tc.softThreshold*100) + '% (' + tc.thresholdStyle + ')', tc.softPull, key + '.softPull') +
     '</div></div>';
@@ -976,9 +1053,13 @@ function renderJoysticksCat(s) {
 function stickBlock(key, title, g, sc) {
   return '<div class="card-group"><div class="card-group-head"><div class="card-group-title">' + glyphImg(g) + title + '</div>' +
     '<div style="display:flex;gap:8px;align-items:center">' +
-    enumSelect(['JoystickMove','DPad','AsMouse','ScrollWheel','Disabled','UdpPlugin'], sc.mode, function(v) { return 'curSet().' + key + '.mode=\'' + v + '\';markDirty();saveActiveProfile(true);renderEdit()'; }) +
+    enumSelect(['JoystickMove','DPad','AsMouse','ScrollWheel','Disabled','AuxJoystick'], sc.mode, function(v) { return 'curSet().' + key + '.mode=\'' + v + '\';markDirty();saveActiveProfile(true);renderEdit()'; }) +
     '<button class="btn btn-sm" onclick="openStickSettings(\'' + key + '\')">&#9881; Settings</button></div></div>' +
     '<div class="os-list">' +
+    ((sc.mode === 'AuxJoystick' || sc.mode === 'UdpPlugin') ? (
+      '<div class="os-row"><div class="os-row-label">Aux X Axis</div>' + auxAxisSelect(sc.auxAxisX || (key === 'rightStick' ? 'Z' : 'X'), 'curSet().' + key + '.auxAxisX=this.value;markDirty();saveActiveProfile(true)', false) + '</div>' +
+      '<div class="os-row"><div class="os-row-label">Aux Y Axis</div>' + auxAxisSelect(sc.auxAxisY || (key === 'rightStick' ? 'Rx' : 'Y'), 'curSet().' + key + '.auxAxisY=this.value;markDirty();saveActiveProfile(true)', false) + '</div>'
+    ) : '') +
     cmdRowHtml(g, 'Click', 'Thumbstick press', sc.clickAction, key + '.clickAction') +
     cmdRowHtml(g, 'Touch', 'Capacitive stick top', sc.touchAction, key + '.touchAction') +
     cmdRowHtml(g, 'Outer Ring', 'Radius ' + Math.round(sc.outerRingRadius*100) + '%', sc.outerRingBinding, key + '.outerRingBinding') +
@@ -1009,10 +1090,20 @@ function padBlock(key, title, g, pc) {
   } else if (pc.mode === 'ScrollWheel') {
     rows += cmdRowHtml(g, 'Clockwise', pc.scrollStyle + ' scroll', pc.scrollCw, key + '.scrollCw') +
             cmdRowHtml(g, 'Counter-Clockwise', pc.scrollStyle + ' scroll', pc.scrollCcw, key + '.scrollCcw');
+  } else if (pc.mode === 'AuxJoystick' || pc.mode === 'UdpPlugin') {
+    var styles = ['SpringCenter','HoldRelative','HoldAbsolute','ClickGrid3x3','TouchGrid3x3'];
+    var curStyle = pc.auxStyle || 'SpringCenter';
+    var styleSel = '<select class="os-select" onchange="curSet().' + key + '.auxStyle=this.value;markDirty();saveActiveProfile(true);renderEdit()">' +
+      styles.map(function(st) { return '<option value="' + st + '"' + (curStyle === st ? ' selected' : '') + '>' + esc(AUX_STYLE_LABELS[st] || st) + '</option>'; }).join('') + '</select>';
+    rows += '<div class="os-row"><div class="os-row-label">Aux Trackpad Style</div>' + styleSel + '</div>' +
+            '<div class="os-row"><div class="os-row-label">Aux X Axis</div>' + auxAxisSelect(pc.auxAxisX || (key === 'rightPad' ? 'Z' : 'X'), 'curSet().' + key + '.auxAxisX=this.value;markDirty();saveActiveProfile(true)', false) + '</div>' +
+            '<div class="os-row"><div class="os-row-label">Aux Y Axis</div>' + auxAxisSelect(pc.auxAxisY || (key === 'rightPad' ? 'Rx' : 'Y'), 'curSet().' + key + '.auxAxisY=this.value;markDirty();saveActiveProfile(true)', false) + '</div>' +
+            '<div class="os-row"><div class="os-row-label">Force / Pressure Axis</div>' + auxAxisSelect(pc.auxForceAxis || 'None', 'curSet().' + key + '.auxForceAxis=this.value;markDirty();saveActiveProfile(true)', true) + '</div>' +
+            '<div class="os-row"><div class="os-row-label">Click Re-Centers Hold Axis</div><div class="toggle ' + (pc.auxClickCenters !== false ? 'on' : '') + '" onclick="curSet().' + key + '.auxClickCenters=!(curSet().' + key + '.auxClickCenters!==false);markDirty();saveActiveProfile(true);renderEdit()"></div></div>';
   }
   return '<div class="card-group"><div class="card-group-head"><div class="card-group-title">' + glyphImg(g) + title + '</div>' +
     '<div style="display:flex;gap:8px;align-items:center">' +
-    enumSelect(['AsMouse','AsJoystick','DPad','ScrollWheel','ButtonPad','Disabled','UdpPlugin'], pc.mode, function(v) { return 'curSet().' + key + '.mode=\'' + v + '\';markDirty();saveActiveProfile(true);renderEdit()'; }) +
+    enumSelect(['AsMouse','AsJoystick','DPad','ScrollWheel','ButtonPad','Disabled','AuxJoystick'], pc.mode, function(v) { return 'curSet().' + key + '.mode=\'' + v + '\';markDirty();saveActiveProfile(true);renderEdit()'; }) +
     '<button class="btn btn-sm" onclick="openPadSettings(\'' + key + '\')">&#9881; Settings</button></div></div>' +
     '<div class="os-list">' + rows + '</div></div>';
 }
@@ -1021,7 +1112,11 @@ function renderGyroCat(s) {
   var gc = s.gyro;
   var acts = ['AlwaysOn','LeftTriggerSoft','LeftTriggerFull','RightTriggerSoft','RightTriggerFull','RightPadTouch','LeftPadTouch','RightStickTouch','LeftStickTouch','L4','L5','R4','R5','L1','R1','LeftGripTouch','RightGripTouch'];
   return '<div class="detail-head"><h2 class="detail-title">Gyroscope</h2></div><div class="os-list">' +
-    '<div class="os-row"><div class="os-glyph">' + glyphImg('Gyro') + '</div><div class="os-row-label">Gyro Behavior</div>' + enumSelect(['Off','AsMouse','AsJoystickRight','AsJoystickLeft','UdpPlugin'], gc.mode, function(v) { return 'setGyroMode(\'' + v + '\')'; }) + '</div>' +
+    '<div class="os-row"><div class="os-glyph">' + glyphImg('Gyro') + '</div><div class="os-row-label">Gyro Behavior</div>' + enumSelect(['Off','AsMouse','AsJoystickRight','AsJoystickLeft','AuxJoystick'], gc.mode, function(v) { return 'setGyroMode(\'' + v + '\')'; }) + '</div>' +
+    ((gc.mode === 'AuxJoystick' || gc.mode === 'UdpPlugin') ? (
+      '<div class="os-row"><div class="os-row-label">Gyro Horizontal Axis</div>' + auxAxisSelect(gc.auxAxisX || 'Rz', 'curSet().gyro.auxAxisX=this.value;markDirty();saveActiveProfile(true)', false) + '</div>' +
+      '<div class="os-row"><div class="os-row-label">Gyro Vertical Axis</div>' + auxAxisSelect(gc.auxAxisY || 'Ry', 'curSet().gyro.auxAxisY=this.value;markDirty();saveActiveProfile(true)', false) + '</div>'
+    ) : '') +
     '<div class="os-row"><div class="os-row-label">Gyro Enable Button</div><select class="os-select" onchange="curSet().gyro.activation=this.value;markDirty();saveActiveProfile(true)">' + acts.map(function(a){ return '<option value="'+a+'"'+(a===gc.activation?' selected':'')+'>'+a+'</option>'; }).join('') + '</select></div>' +
     '<div class="os-row"><div class="os-row-label">Button Behavior</div>' + enumSelect(['HoldToEnable','HoldToSuppress','Toggle'], gc.activationStyle, function(v) { return 'curSet().gyro.activationStyle=\'' + v + '\';markDirty();saveActiveProfile(true)'; }) + '</div>' +
     '<div class="os-row"><div class="os-row-label">Steering Axis</div>' + enumSelect(['Yaw','Roll','PlayerSpace'], gc.steerAxis, function(v) { return 'curSet().gyro.steerAxis=\'' + v + '\';markDirty();saveActiveProfile(true)'; }) + '</div>' +
@@ -1283,12 +1378,29 @@ function setPickerTab(tab) {
         '<button class="btn btn-sm" onclick="applyPickedTarget({kind:\'ActionSet\',actionSetName:\''+esc(as.name)+'\',actionSetHold:true})">Hold Layer</button></div>';
     }).join('') + '</div>';
   } else if (tab === 'UdpPlugin') {
-    body.innerHTML = '<div style="text-align:center;padding:34px 20px">' +
-      '<div style="font-size:38px;color:var(--udp);margin-bottom:10px">&#128225;</div>' +
-      '<h3 style="margin:0 0 8px;color:var(--udp)">Forward Input to UDP Plugin</h3>' +
-      '<p style="color:var(--muted);max-width:440px;margin:0 auto 20px;line-height:1.5">Disables local Xbox 360 / Keyboard / Mouse emulation for this control and lets external plugins (like Joystick Gremlin on <code>127.0.0.1:41955</code>) own it exclusively.</p>' +
-      '<button class="btn btn-primary" style="background:var(--udp);color:#06131a;padding:11px 26px" onclick="applyPickedTarget({kind:\'UdpPlugin\'})">Bind to UDP (Plugin)</button>' +
-      '</div>';
+    var pt = document.getElementById('pickerTitle');
+    var defBtn = defaultAuxBtnForTitle(pt ? pt.textContent : '');
+    var groups = [
+      { title:'Back Grips & System', btns:[1,2,3,4,13,14] },
+      { title:'Pads, Cap-Touches & Triggers', btns:[5,6,7,8,9,10,11,12,15,16] },
+      { title:'Left Pad Grid (3x3)', btns:[17,18,19,20,21,22,23,24,25] },
+      { title:'Right Pad Grid (3x3)', btns:[26,27,28,29,30,31,32,33,34] },
+      { title:'Pad Directions', btns:[35,36,37,38,39,40,41,42] },
+      { title:'Custom Aux Slots', btns:[57,58,59,60,61,62,63,64] }
+    ];
+    var ah = '<div style="margin-bottom:14px;padding:12px 14px;border:1px solid rgba(56,189,248,0.35);border-radius:10px;background:rgba(56,189,248,0.08);display:flex;align-items:center;justify-content:space-between;gap:12px">' +
+      '<div><div style="font-weight:600;color:var(--udp)">Direct Aux Flight Controller Channel</div>' +
+      '<div style="font-size:11.5px;color:var(--muted);margin-top:2px">Outputs directly to the built-in 8-axis / 64-button USB/IP HID Joystick (no vJoy). Controls bound to Keyboard/Mouse/Gamepad stay silent on Aux.</div></div>' +
+      '<button class="btn btn-primary" style="background:var(--udp);color:#06131a;white-space:nowrap" onclick="applyPickedTarget({kind:\'AuxButton\',auxButton:' + defBtn + '})">Bind as ' + esc(auxBtnLabel(defBtn)) + '</button></div>';
+    groups.forEach(function(gr) {
+      ah += '<div style="font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:10px 0 6px">' + esc(gr.title) + '</div>' +
+            '<div style="display:flex;flex-wrap:wrap;gap:6px">';
+      gr.btns.forEach(function(b) {
+        ah += '<button class="btn btn-sm" onclick="applyPickedTarget({kind:\'AuxButton\',auxButton:' + b + '})">' + esc(auxBtnLabel(b)) + '</button>';
+      });
+      ah += '</div>';
+    });
+    body.innerHTML = ah;
   }
 }
 

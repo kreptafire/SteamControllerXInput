@@ -48,6 +48,10 @@ namespace SCXInputBridge
         public bool ExternalFlagFromRemote;
         public bool SteamYielded;
         public bool NativeSteamInputActive;
+        public bool AuxJoystickActive;
+        public string AuxJoystickName;
+        public ulong OutAuxButtons;
+        public string SteamFilterSummary;
         public bool StandaloneDesktop;
         public bool DesktopActiveNow;
         public bool AppFocused;
@@ -324,6 +328,10 @@ namespace SCXInputBridge
         public uint RemoteDeviceId;
         public TritonHidDevice HidDevice;
         public VirtualSteamDeckUsbipDevice VirtualSteamInput;
+        public VirtualAuxHidUsbipDevice AuxJoystick;
+        public readonly short[] LastAuxAxes = new short[8];
+        public ulong LastAuxButtons;
+        public string SteamFilterSummary = "";
         public bool HasRawNeptune64;
         public readonly byte[] LastRawNeptune64 = new byte[64];
         public uint VirtualSeq32;
@@ -474,6 +482,8 @@ namespace SCXInputBridge
             s.Transport = Transport;
             s.TransportLabel = TransportLabel;
             s.NativeSteamInputActive = (VirtualSteamInput != null && VirtualSteamInput.IsAttached);
+            s.AuxJoystickActive = (AuxJoystick != null && AuxJoystick.IsAttached);
+            s.AuxJoystickName = AuxJoystick != null ? AuxJoystick.ProductName : "";
             s.SteamYielded = (Transport != DeviceTransport.RemoteUdp) ? steamYielded : s.NativeSteamInputActive;
             s.AppFocused = appFocused;
             string autoId;
@@ -502,6 +512,8 @@ namespace SCXInputBridge
                 s.OutLy = OutLy;
                 s.OutRx = OutRx;
                 s.OutRy = OutRy;
+                s.OutAuxButtons = LastAuxButtons;
+                s.SteamFilterSummary = SteamFilterSummary ?? "";
             }
             string effId = autoId ?? settings.GetProfileForDevice(DeviceId, ControllerType);
             ControllerProfile prof = profiles.GetById(effId);
@@ -518,6 +530,8 @@ namespace SCXInputBridge
             try { Desktop.ReleaseAll(); } catch { }
             try { if (VirtualSteamInput != null) VirtualSteamInput.Dispose(); } catch { }
             VirtualSteamInput = null;
+            try { if (AuxJoystick != null) AuxJoystick.Dispose(); } catch { }
+            AuxJoystick = null;
             try { Pad.Dispose(); } catch { }
             lock (HidOpLock)
             {

@@ -35,6 +35,9 @@ namespace SCXInputBridge
             public short PrevScrollY;
             public long LastTouchDownMs;
             public long DoubleTapUntilMs;
+            public double HoldAuxX;
+            public double HoldAuxY;
+            public bool PrevClick;
         }
 
         private readonly Dictionary<string, ActState> _actStates = new Dictionary<string, ActState>();
@@ -44,6 +47,9 @@ namespace SCXInputBridge
         private readonly bool[] _heldMouse = new bool[5];
         private readonly HashSet<ushort> _frameKeys = new HashSet<ushort>();
         private readonly bool[] _frameMouse = new bool[5];
+        private readonly short[] _auxAxes = new short[8];
+        private ulong _auxButtons = 0UL;
+        private bool _auxOnlyNow = false;
 
         private string _activeProfileId = "";
         private int _baseSetIdx = 0;
@@ -65,6 +71,31 @@ namespace SCXInputBridge
         public string ActiveSetName { get { return _activeSetName; } }
         public int ActiveSetIndex { get { return _holdSetIdx >= 0 ? _holdSetIdx : _baseSetIdx; } }
         public bool IsCoasting { get { return _leftPad.Ball.IsCoasting || _rightPad.Ball.IsCoasting; } }
+
+        public void CopyAuxOutput(short[] dest8, out ulong buttons64)
+        {
+            if (dest8 != null)
+            {
+                int n = Math.Min(8, dest8.Length);
+                for (int i = 0; i < n; i++) dest8[i] = _auxAxes[i];
+            }
+            buttons64 = _auxButtons;
+        }
+
+        private void SetAuxAxis(AuxAxisId ax, int signedVal)
+        {
+            int idx = (int)ax - 1;
+            if (idx < 0 || idx >= 8) return;
+            if (signedVal < -32768) signedVal = -32768;
+            if (signedVal > 32767) signedVal = 32767;
+            _auxAxes[idx] = (short)signedVal;
+        }
+
+        private void SetAuxButton(int btn1Based)
+        {
+            if (btn1Based < 1 || btn1Based > 64) return;
+            _auxButtons |= (1UL << (btn1Based - 1));
+        }
 
         public void SelectActionSetByIndex(ControllerProfile profile, int idx)
         {
@@ -146,6 +177,8 @@ namespace SCXInputBridge
             _rightPad.PrevTouch = false;
             _leftPad.HasScrollAngle = false;
             _rightPad.HasScrollAngle = false;
+            _leftPad.HoldAuxX = 0; _leftPad.HoldAuxY = 0; _leftPad.PrevClick = false;
+            _rightPad.HoldAuxX = 0; _rightPad.HoldAuxY = 0; _rightPad.PrevClick = false;
             _gyroToggleOn = false;
             _prevGyroBtn = false;
             _gyroRemX = 0; _gyroRemY = 0;
@@ -154,6 +187,8 @@ namespace SCXInputBridge
             _ltSoftFired = false; _rtSoftFired = false;
             _ltFullLatch = false; _rtFullLatch = false;
             _holdSetIdx = -1;
+            Array.Clear(_auxAxes, 0, 8);
+            _auxButtons = 0UL;
         }
 
         private void SyncProfile(ControllerProfile profile)
@@ -270,9 +305,34 @@ namespace SCXInputBridge
             out short outRx,
             out short outRy)
         {
+            Process(profile, ref st, prevBtns, nowSec, nowMs, suppressTritonBtns, onHaptic, onActionSetChanged,
+                out outXusbBtns, out outLt, out outRt, out outLx, out outLy, out outRx, out outRy, false);
+        }
+
+        public void Process(
+            ControllerProfile profile,
+            ref TritonState st,
+            uint prevBtns,
+            double nowSec,
+            long nowMs,
+            uint suppressTritonBtns,
+            Action<HapticEvent> onHaptic,
+            Action<string> onActionSetChanged,
+            out ushort outXusbBtns,
+            out byte outLt,
+            out byte outRt,
+            out short outLx,
+            out short outLy,
+            out short outRx,
+            out short outRy,
+            bool auxOnlyMode)
+        {
             outXusbBtns = 0;
             outLt = 0; outRt = 0;
             outLx = 0; outLy = 0; outRx = 0; outRy = 0;
+            Array.Clear(_auxAxes, 0, 8);
+            _auxButtons = 0UL;
+            _auxOnlyNow = auxOnlyMode;
             if (profile == null || profile.ActionSets.Count == 0) return;
 
             SyncProfile(profile);
@@ -329,19 +389,29 @@ namespace SCXInputBridge
             }
 
             // 3. Dual-stage triggers
-            EvalTrigger(profile, set.LeftTrigger, "LT", ltNorm, lTrigVal, ltClick, ref _ltSoftFired, ref _ltFullLatch, Protocol.HapticSideLeft, nowMs, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
-            EvalTrigger(profile, set.RightTrigger, "RT", rtNorm, rTrigVal, rtClick, ref _rtSoftFired, ref _rtFullLatch, Protocol.HapticSideRight, nowMs, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
+            EvalTrigger(profile, set.LeftTrigger, "LT", ltNorm, lTrigVal, ltClick, ref _ltSoftFired, ref _ltFullLatch, Protocol.HapticSideLeft, nowMs, _auxOnlyNow ? null : onHaptic, ref outXusbBtns, ref outLt, ref outRt);
+            EvalTrigger(profile, set.RightTrigger, "RT", rtNorm, rTrigVal, rtClick, ref _rtSoftFired, ref _rtFullLatch, Protocol.HapticSideRight, nowMs, _auxOnlyNow ? null : onHaptic, ref outXusbBtns, ref outLt, ref outRt);
 
             // 4. Joysticks
-            EvalStick(profile, set.LeftStick, "LS", st.Lsx, st.Lsy, (effBtns & Protocol.BtnL3) != 0, (effBtns & Protocol.BtnLeftStickTouch) != 0, Protocol.HapticSideLeft, nowMs, onHaptic, ref outXusbBtns, ref outLt, ref outRt, ref outLxF, ref outLyF, ref outRxF, ref outRyF);
-            EvalStick(profile, set.RightStick, "RS", st.Rsx, st.Rsy, (effBtns & Protocol.BtnR3) != 0, (effBtns & Protocol.BtnRightStickTouch) != 0, Protocol.HapticSideRight, nowMs, onHaptic, ref outXusbBtns, ref outLt, ref outRt, ref outLxF, ref outLyF, ref outRxF, ref outRyF);
+            EvalStick(profile, set.LeftStick, "LS", st.Lsx, st.Lsy, (effBtns & Protocol.BtnL3) != 0, (effBtns & Protocol.BtnLeftStickTouch) != 0, Protocol.HapticSideLeft, nowMs, _auxOnlyNow ? null : onHaptic, ref outXusbBtns, ref outLt, ref outRt, ref outLxF, ref outLyF, ref outRxF, ref outRyF);
+            EvalStick(profile, set.RightStick, "RS", st.Rsx, st.Rsy, (effBtns & Protocol.BtnR3) != 0, (effBtns & Protocol.BtnRightStickTouch) != 0, Protocol.HapticSideRight, nowMs, _auxOnlyNow ? null : onHaptic, ref outXusbBtns, ref outLt, ref outRt, ref outLxF, ref outLyF, ref outRxF, ref outRyF);
 
             // 5. Trackpads
-            EvalPad(profile, _leftPad, set.LeftPad, "LP", (effBtns & Protocol.BtnLeftPadTouch) != 0, (effBtns & Protocol.BtnLeftPadClick) != 0, st.Lpx, st.Lpy, Protocol.HapticSideLeft, nowSec, nowMs, onHaptic, ref outXusbBtns, ref outLt, ref outRt, ref outLxF, ref outLyF, ref outRxF, ref outRyF);
-            EvalPad(profile, _rightPad, set.RightPad, "RP", (effBtns & Protocol.BtnRightPadTouch) != 0, (effBtns & Protocol.BtnRightPadClick) != 0, st.Rpx, st.Rpy, Protocol.HapticSideRight, nowSec, nowMs, onHaptic, ref outXusbBtns, ref outLt, ref outRt, ref outLxF, ref outLyF, ref outRxF, ref outRyF);
+            EvalPad(profile, _leftPad, set.LeftPad, "LP", (effBtns & Protocol.BtnLeftPadTouch) != 0, (effBtns & Protocol.BtnLeftPadClick) != 0, st.Lpx, st.Lpy, st.Lpp, Protocol.HapticSideLeft, nowSec, nowMs, _auxOnlyNow ? null : onHaptic, ref outXusbBtns, ref outLt, ref outRt, ref outLxF, ref outLyF, ref outRxF, ref outRyF);
+            EvalPad(profile, _rightPad, set.RightPad, "RP", (effBtns & Protocol.BtnRightPadTouch) != 0, (effBtns & Protocol.BtnRightPadClick) != 0, st.Rpx, st.Rpy, st.Rpp, Protocol.HapticSideRight, nowSec, nowMs, _auxOnlyNow ? null : onHaptic, ref outXusbBtns, ref outLt, ref outRt, ref outLxF, ref outLyF, ref outRxF, ref outRyF);
 
             // 6. Gyroscope
             EvalGyro(set.Gyro, ref st, ltNorm, rtNorm, ltClick, rtClick, ref outLxF, ref outLyF, ref outRxF, ref outRyF);
+
+            if (_auxOnlyNow)
+            {
+                if (_baseSetIdx != prevBaseSetIdx && _baseSetIdx >= 0 && _baseSetIdx < profile.ActionSets.Count)
+                {
+                    _activeSetName = profile.ActionSets[_baseSetIdx].Name;
+                    if (onActionSetChanged != null) onActionSetChanged(_activeSetName);
+                }
+                return;
+            }
 
             // Clamp combined analog axes
             outLx = ClampAxis(outLxF);
@@ -421,7 +491,9 @@ namespace SCXInputBridge
             for (int i = 0; i < binding.Activators.Count; i++)
             {
                 ActivatorEntry check = binding.Activators[i];
-                if (check == null || check.Target == null || check.Target.Kind == OutputKind.None || check.Target.Kind == OutputKind.UdpPlugin)
+                if (check == null || check.Target == null || check.Target.Kind == OutputKind.None)
+                    continue;
+                if (_auxOnlyNow && check.Target.Kind != OutputKind.AuxButton && check.Target.Kind != OutputKind.UdpPlugin && check.Target.Kind != OutputKind.ActionSet)
                     continue;
                 if (check.Kind == ActivatorKind.LongPress)
                 {
@@ -440,7 +512,9 @@ namespace SCXInputBridge
             for (int i = 0; i < binding.Activators.Count; i++)
             {
                 ActivatorEntry ae = binding.Activators[i];
-                if (ae == null || ae.Target == null || ae.Target.Kind == OutputKind.None || ae.Target.Kind == OutputKind.UdpPlugin)
+                if (ae == null || ae.Target == null || ae.Target.Kind == OutputKind.None)
+                    continue;
+                if (_auxOnlyNow && ae.Target.Kind != OutputKind.AuxButton && ae.Target.Kind != OutputKind.UdpPlugin && ae.Target.Kind != OutputKind.ActionSet)
                     continue;
 
                 ActState s = GetActState(idPrefix + "_" + i);
@@ -561,16 +635,22 @@ namespace SCXInputBridge
                 bool actEdge = triggered && !s.PrevTriggered;
                 s.PrevTriggered = triggered;
                 if (triggered)
-                    ApplyTarget(profile, ae.Target, actEdge, ref outBtns, ref outLt, ref outRt);
+                    ApplyTarget(profile, idPrefix, ae.Target, actEdge, ref outBtns, ref outLt, ref outRt);
             }
         }
 
-        private void ApplyTarget(ControllerProfile profile, BindingTarget t, bool isEdge, ref ushort outBtns, ref byte outLt, ref byte outRt)
+        private void ApplyTarget(ControllerProfile profile, string idPrefix, BindingTarget t, bool isEdge, ref ushort outBtns, ref byte outLt, ref byte outRt)
         {
             if (t == null) return;
             switch (t.Kind)
             {
+                case OutputKind.AuxButton:
+                case OutputKind.UdpPlugin:
+                    int btn = t.AuxButton > 0 ? t.AuxButton : AuxChannelMeta.DefaultButtonForControl(idPrefix);
+                    SetAuxButton(btn);
+                    break;
                 case OutputKind.Gamepad:
+                    if (_auxOnlyNow) return;
                     switch (t.Gamepad)
                     {
                         case GamepadButton.A: outBtns |= Protocol.XusbA; break;
@@ -592,6 +672,7 @@ namespace SCXInputBridge
                     }
                     break;
                 case OutputKind.Keyboard:
+                    if (_auxOnlyNow) return;
                     if (t.KeyCtrl) _frameKeys.Add(0xA2);
                     if (t.KeyShift) _frameKeys.Add(0xA0);
                     if (t.KeyAlt) _frameKeys.Add(0xA4);
@@ -599,6 +680,7 @@ namespace SCXInputBridge
                     if (t.KeyVk != 0) _frameKeys.Add(t.KeyVk);
                     break;
                 case OutputKind.Mouse:
+                    if (_auxOnlyNow) return;
                     switch (t.Mouse)
                     {
                         case MouseAction.LeftClick: _frameMouse[0] = true; break;
@@ -643,8 +725,6 @@ namespace SCXInputBridge
             ref byte outLt,
             ref byte outRt)
         {
-            if (tc.AnalogMode == TriggerAnalogMode.UdpPlugin) return;
-
             bool softActive = (tc.ThresholdStyle == TriggerThresholdStyle.HairTrigger)
                 ? (norm >= Math.Max(0.05, tc.SoftThreshold * 0.65))
                 : (norm >= tc.SoftThreshold);
@@ -658,6 +738,14 @@ namespace SCXInputBridge
             if (!suppressSoft)
                 EvalBinding(profile, tag + "_S", tc.SoftPull, softActive, nowMs, side, onHaptic, ref outBtns, ref outLt, ref outRt);
             EvalBinding(profile, tag + "_F", tc.FullPull, fullClick, nowMs, side, onHaptic, ref outBtns, ref outLt, ref outRt);
+
+            if (tc.AnalogMode == TriggerAnalogMode.AuxAxis || tc.AnalogMode == TriggerAnalogMode.UdpPlugin)
+            {
+                int scaled = (rawByte * 65535 / 255) - 32768;
+                SetAuxAxis(tc.AuxAxis, scaled);
+                return;
+            }
+            if (_auxOnlyNow) return;
 
             if (tc.AnalogMode == TriggerAnalogMode.LeftTrigger)
             {
@@ -734,16 +822,24 @@ namespace SCXInputBridge
             ref double outRx,
             ref double outRy)
         {
-            if (cfg.Mode == StickMode.UdpPlugin || cfg.Mode == StickMode.Disabled) return;
+            EvalBinding(profile, tag + "_click", cfg.ClickAction, clickDown, nowMs, side, onHaptic, ref outBtns, ref outLt, ref outRt);
+            EvalBinding(profile, tag + "_touch", cfg.TouchAction, touchDown, nowMs, side, onHaptic, ref outBtns, ref outLt, ref outRt);
 
-            EvalBinding(profile, tag + "_CLK", cfg.ClickAction, clickDown, nowMs, side, onHaptic, ref outBtns, ref outLt, ref outRt);
-            EvalBinding(profile, tag + "_TCH", cfg.TouchAction, touchDown, nowMs, side, onHaptic, ref outBtns, ref outLt, ref outRt);
+            if (cfg.Mode == StickMode.Disabled) return;
 
             double x, y, mag;
             ShapeStick(rawX, rawY, cfg, out x, out y, out mag);
 
             if (cfg.OuterRingBinding.Primary.Target.Kind != OutputKind.None)
                 EvalBinding(profile, tag + "_OUT", cfg.OuterRingBinding, mag >= cfg.OuterRingRadius, nowMs, side, onHaptic, ref outBtns, ref outLt, ref outRt);
+
+            if (cfg.Mode == StickMode.AuxJoystick || cfg.Mode == StickMode.UdpPlugin)
+            {
+                SetAuxAxis(cfg.AuxAxisX, (int)Math.Round(x * 32767.0));
+                SetAuxAxis(cfg.AuxAxisY, (int)Math.Round(y * 32767.0));
+                return;
+            }
+            if (_auxOnlyNow && cfg.Mode != StickMode.DPad) return;
 
             switch (cfg.Mode)
             {
@@ -816,6 +912,7 @@ namespace SCXInputBridge
             bool click,
             short rawX,
             short rawY,
+            ushort rawPressure,
             byte side,
             double nowSec,
             long nowMs,
@@ -828,13 +925,6 @@ namespace SCXInputBridge
             ref double outRx,
             ref double outRy)
         {
-            if (cfg.Mode == PadMode.UdpPlugin || cfg.Mode == PadMode.Disabled)
-            {
-                ps.PrevTouch = touch;
-                ps.Ball.Reset();
-                return;
-            }
-
             if (touch && !ps.PrevTouch)
             {
                 if (ps.LastTouchDownMs > 0 && (nowMs - ps.LastTouchDownMs) <= 270)
@@ -842,9 +932,17 @@ namespace SCXInputBridge
                 ps.LastTouchDownMs = nowMs;
             }
 
-            EvalBinding(profile, tag + "_CLK", cfg.ClickAction, click, nowMs, side, onHaptic, ref outBtns, ref outLt, ref outRt);
-            EvalBinding(profile, tag + "_TCH", cfg.TouchAction, touch, nowMs, side, onHaptic, ref outBtns, ref outLt, ref outRt);
-            EvalBinding(profile, tag + "_DTAP", cfg.DoubleTapAction, ps.DoubleTapUntilMs > 0 && nowMs < ps.DoubleTapUntilMs, nowMs, side, onHaptic, ref outBtns, ref outLt, ref outRt);
+            EvalBinding(profile, tag + "_click", cfg.ClickAction, click, nowMs, side, onHaptic, ref outBtns, ref outLt, ref outRt);
+            EvalBinding(profile, tag + "_touch", cfg.TouchAction, touch, nowMs, side, onHaptic, ref outBtns, ref outLt, ref outRt);
+            EvalBinding(profile, tag + "_dtap", cfg.DoubleTapAction, ps.DoubleTapUntilMs > 0 && nowMs < ps.DoubleTapUntilMs, nowMs, side, onHaptic, ref outBtns, ref outLt, ref outRt);
+
+            if (cfg.Mode == PadMode.Disabled)
+            {
+                ps.PrevTouch = touch;
+                ps.PrevClick = click;
+                ps.Ball.Reset();
+                return;
+            }
 
             double nx = rawX / 32767.0;
             double ny = rawY / 32767.0;
@@ -857,6 +955,94 @@ namespace SCXInputBridge
                 nx = rx; ny = ry;
             }
             double mag = Math.Min(1.0, Math.Sqrt(nx * nx + ny * ny));
+
+            if (cfg.Mode == PadMode.AuxJoystick || cfg.Mode == PadMode.UdpPlugin)
+            {
+                if (cfg.AuxForceAxis != AuxAxisId.None)
+                {
+                    int forceVal = touch ? Math.Min(32767, ((int)rawPressure * 2) - 32768) : -32768;
+                    SetAuxAxis(cfg.AuxForceAxis, forceVal);
+                }
+
+                bool activeTouch = touch && (!cfg.RequiresClick || click);
+                if (cfg.AuxStyle == AuxPadStyle.SpringCenter)
+                {
+                    if (activeTouch && mag > cfg.Deadzone)
+                    {
+                        double span = Math.Max(0.1, 1.0 - cfg.Deadzone);
+                        double scaled = Math.Min(1.0, ((mag - cfg.Deadzone) / span) * cfg.Sensitivity);
+                        double ux = nx / mag;
+                        double uy = ny / mag;
+                        SetAuxAxis(cfg.AuxAxisX, (int)Math.Round(ux * scaled * 32767.0));
+                        SetAuxAxis(cfg.AuxAxisY, (int)Math.Round(uy * scaled * 32767.0));
+                    }
+                    else
+                    {
+                        SetAuxAxis(cfg.AuxAxisX, 0);
+                        SetAuxAxis(cfg.AuxAxisY, 0);
+                    }
+                }
+                else if (cfg.AuxStyle == AuxPadStyle.HoldRelative)
+                {
+                    if (cfg.AuxClickCenters && click && !ps.PrevClick)
+                    {
+                        ps.HoldAuxX = 0.0;
+                        ps.HoldAuxY = 0.0;
+                    }
+                    else if (activeTouch && ps.PrevTouch)
+                    {
+                        double dx = ((double)(rawX - ps.PrevX) / 32767.0) * cfg.Sensitivity;
+                        double dy = ((double)(rawY - ps.PrevY) / 32767.0) * cfg.Sensitivity;
+                        ps.HoldAuxX = Math.Max(-1.0, Math.Min(1.0, ps.HoldAuxX + dx));
+                        ps.HoldAuxY = Math.Max(-1.0, Math.Min(1.0, ps.HoldAuxY + dy));
+                    }
+                    SetAuxAxis(cfg.AuxAxisX, (int)Math.Round(ps.HoldAuxX * 32767.0));
+                    SetAuxAxis(cfg.AuxAxisY, (int)Math.Round(ps.HoldAuxY * 32767.0));
+                }
+                else if (cfg.AuxStyle == AuxPadStyle.HoldAbsolute)
+                {
+                    if (cfg.AuxClickCenters && click && !ps.PrevClick)
+                    {
+                        ps.HoldAuxX = 0.0;
+                        ps.HoldAuxY = 0.0;
+                    }
+                    else if (activeTouch)
+                    {
+                        ps.HoldAuxX = Math.Max(-1.0, Math.Min(1.0, nx * cfg.Sensitivity));
+                        ps.HoldAuxY = Math.Max(-1.0, Math.Min(1.0, ny * cfg.Sensitivity));
+                    }
+                    SetAuxAxis(cfg.AuxAxisX, (int)Math.Round(ps.HoldAuxX * 32767.0));
+                    SetAuxAxis(cfg.AuxAxisY, (int)Math.Round(ps.HoldAuxY * 32767.0));
+                }
+                else if (cfg.AuxStyle == AuxPadStyle.ClickGrid3x3 || cfg.AuxStyle == AuxPadStyle.TouchGrid3x3)
+                {
+                    bool fire = (cfg.AuxStyle == AuxPadStyle.ClickGrid3x3) ? click : touch;
+                    if (fire)
+                    {
+                        int col = nx < -0.333 ? 0 : (nx > 0.333 ? 2 : 1);
+                        int row = ny > 0.333 ? 0 : (ny < -0.333 ? 2 : 1);
+                        int baseBtn = cfg.AuxGridStartButton > 0 ? cfg.AuxGridStartButton : (tag == "RP" ? 26 : 17);
+                        SetAuxButton(baseBtn + row * 3 + col);
+                    }
+                }
+
+                ps.PrevTouch = touch;
+                ps.PrevClick = click;
+                ps.PrevX = rawX;
+                ps.PrevY = rawY;
+                ps.Ball.Reset();
+                return;
+            }
+
+            if (_auxOnlyNow && cfg.Mode != PadMode.DPad && cfg.Mode != PadMode.ButtonPad)
+            {
+                ps.PrevTouch = touch;
+                ps.PrevClick = click;
+                ps.PrevX = rawX;
+                ps.PrevY = rawY;
+                ps.Ball.Reset();
+                return;
+            }
 
             switch (cfg.Mode)
             {
@@ -966,6 +1152,7 @@ namespace SCXInputBridge
             }
 
             ps.PrevTouch = touch;
+            ps.PrevClick = click;
             ps.PrevX = rawX;
             ps.PrevY = rawY;
         }
@@ -982,7 +1169,9 @@ namespace SCXInputBridge
             ref double outRx,
             ref double outRy)
         {
-            if (gc.Mode == GyroMode.Off || gc.Mode == GyroMode.UdpPlugin) return;
+            if (gc.Mode == GyroMode.Off) return;
+            bool isAuxGyro = (gc.Mode == GyroMode.AuxJoystick || gc.Mode == GyroMode.UdpPlugin);
+            if (_auxOnlyNow && !isAuxGyro) return;
 
             bool btnDown = IsGyroButtonActive(gc.Activation, ref st, ltNorm, rtNorm, ltClick, rtClick);
             bool active;
@@ -1022,7 +1211,14 @@ namespace SCXInputBridge
             double damp = 1.0 - (gc.TriggerDampening * rtNorm);
             double sens = gc.Sensitivity * damp;
 
-            if (gc.Mode == GyroMode.AsMouse)
+            if (isAuxGyro)
+            {
+                int axX = (int)Math.Round(Math.Max(-1.0, Math.Min(1.0, (yaw / 180.0) * sens)) * 32767.0);
+                int axY = (int)Math.Round(Math.Max(-1.0, Math.Min(1.0, (-pitch / 180.0) * sens * gc.VerticalScale)) * 32767.0);
+                SetAuxAxis(gc.AuxAxisX, axX);
+                SetAuxAxis(gc.AuxAxisY, axY);
+            }
+            else if (gc.Mode == GyroMode.AsMouse)
             {
                 _gyroRemX += yaw * 0.14 * sens;
                 _gyroRemY += pitch * 0.14 * sens * gc.VerticalScale;

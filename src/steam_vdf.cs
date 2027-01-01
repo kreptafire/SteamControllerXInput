@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Text;
@@ -520,17 +521,19 @@ namespace SCXInputBridge
                 catch { }
             }
 
-            // 3. Workshop layouts
+            // 3. Workshop layouts (.vdf and legacy *_legacy.bin VDF text files)
             string wsDir = Path.Combine(steamRoot, @"steamapps\workshop\content\241100");
             if (Directory.Exists(wsDir))
             {
                 try
                 {
-                    string[] vdfs = Directory.GetFiles(wsDir, "*.vdf", SearchOption.AllDirectories);
-                    for (int i = 0; i < vdfs.Length; i++)
+                    string[] allFiles = Directory.GetFiles(wsDir, "*.*", SearchOption.AllDirectories);
+                    for (int i = 0; i < allFiles.Length; i++)
                     {
-                        string folder = Path.GetFileName(Path.GetDirectoryName(vdfs[i]));
-                        AddConfigEntry(list, vdfs[i], "Workshop Layouts", "Workshop #" + folder, appNames);
+                        string fn = Path.GetFileName(allFiles[i]).ToLowerInvariant();
+                        if (!fn.EndsWith(".vdf") && !fn.EndsWith("_legacy.bin")) continue;
+                        string folder = Path.GetFileName(Path.GetDirectoryName(allFiles[i]));
+                        AddConfigEntry(list, allFiles[i], "Workshop Layouts", "Workshop #" + folder, appNames);
                     }
                 }
                 catch { }
@@ -1097,6 +1100,564 @@ namespace SCXInputBridge
             if (node == null) return;
             ButtonBinding b = ParseInputBinding(node, presetNames, res);
             if (HasAnyBinding(b)) set.SetButton(slot, b);
+        }
+    }
+
+    internal sealed class SteamInputUsageMask
+    {
+        public bool Valid;
+        public uint ClaimedButtons;
+        public bool LeftTriggerAnalog;
+        public bool RightTriggerAnalog;
+        public bool LeftStickAxes;
+        public bool RightStickAxes;
+        public bool LeftPadSurface;
+        public bool RightPadSurface;
+        public bool LeftPadForce = false;
+        public bool RightPadForce = false;
+        public bool GyroActive;
+        public string ActiveProfileSummary;
+
+        public SteamInputUsageMask()
+        {
+            ClaimedButtons = Protocol.BtnSteam | Protocol.BtnQam;
+            ActiveProfileSummary = "";
+        }
+
+        public void FilterTritonState(ref TritonState st)
+        {
+            st.Buttons &= ~ClaimedButtons;
+            if (LeftTriggerAnalog) st.TrigL = 0;
+            if (RightTriggerAnalog) st.TrigR = 0;
+            if (LeftStickAxes) { st.Lsx = 0; st.Lsy = 0; }
+            if (RightStickAxes) { st.Rsx = 0; st.Rsy = 0; }
+            if (LeftPadSurface)
+            {
+                st.Lpx = 0;
+                st.Lpy = 0;
+                st.Lpp = 0;
+                st.Buttons &= ~(Protocol.BtnLeftPadTouch | Protocol.BtnLeftPadClick);
+            }
+            else if (LeftPadForce)
+            {
+                st.Lpp = 0;
+            }
+            if (RightPadSurface)
+            {
+                st.Rpx = 0;
+                st.Rpy = 0;
+                st.Rpp = 0;
+                st.Buttons &= ~(Protocol.BtnRightPadTouch | Protocol.BtnRightPadClick);
+            }
+            else if (RightPadForce)
+            {
+                st.Rpp = 0;
+            }
+            if (GyroActive) { st.Gx = 0; st.Gy = 0; st.Gz = 0; }
+        }
+    }
+
+    internal sealed class SteamActiveProfileMonitor
+    {
+        private readonly object _lock = new object();
+        private long _lastRefreshMs;
+        private string _tritonPath = "";
+        private DateTime _tritonWriteUtc = DateTime.MinValue;
+        private SteamInputUsageMask _tritonMask;
+        private string _neptunePath = "";
+        private DateTime _neptuneWriteUtc = DateTime.MinValue;
+        private SteamInputUsageMask _neptuneMask;
+
+        public SteamInputUsageMask GetMask(bool isSteamDeck)
+        {
+            lock (_lock)
+            {
+                return isSteamDeck ? _neptuneMask : _tritonMask;
+            }
+        }
+
+        public void Refresh(string fgExe, int fgPid)
+        {
+            Refresh(fgExe, fgPid, false);
+        }
+
+        public void Refresh(string fgExe, int fgPid, bool force)
+        {
+            long nowMs = Environment.TickCount & 0x7FFFFFFF;
+            if (!force && _lastRefreshMs != 0 && (nowMs - _lastRefreshMs) >= 0 && (nowMs - _lastRefreshMs) < 1000)
+                return;
+            _lastRefreshMs = nowMs;
+
+            string steamRoot = SteamDiscovery.FindSteamRoot();
+            if (string.IsNullOrEmpty(steamRoot)) return;
+
+            string appKey = ResolveActiveAppKey(steamRoot, fgExe, fgPid);
+            if (string.IsNullOrEmpty(appKey)) appKey = "413080";
+
+            RefreshController(steamRoot, appKey, false);
+            RefreshController(steamRoot, appKey, true);
+        }
+
+        public SteamInputUsageMask ParseFileForTest(string path, string appLabel)
+        {
+            return ParseProfileMask(path, appLabel);
+        }
+
+        private void RefreshController(string steamRoot, string appKey, bool isNeptune)
+        {
+            string resolved = ResolveProfilePath(steamRoot, appKey, isNeptune);
+            DateTime wt = DateTime.MinValue;
+            if (!string.IsNullOrEmpty(resolved) && File.Exists(resolved))
+            {
+                try { wt = File.GetLastWriteTimeUtc(resolved); } catch { }
+            }
+
+            lock (_lock)
+            {
+                if (isNeptune)
+                {
+                    if (string.Equals(resolved, _neptunePath, StringComparison.OrdinalIgnoreCase) && wt == _neptuneWriteUtc && _neptuneMask != null)
+                        return;
+                }
+                else
+                {
+                    if (string.Equals(resolved, _tritonPath, StringComparison.OrdinalIgnoreCase) && wt == _tritonWriteUtc && _tritonMask != null)
+                        return;
+                }
+            }
+
+            SteamInputUsageMask mask = (!string.IsNullOrEmpty(resolved) && File.Exists(resolved))
+                ? ParseProfileMask(resolved, appKey)
+                : new SteamInputUsageMask();
+
+            lock (_lock)
+            {
+                if (isNeptune)
+                {
+                    _neptunePath = resolved ?? "";
+                    _neptuneWriteUtc = wt;
+                    _neptuneMask = mask;
+                }
+                else
+                {
+                    _tritonPath = resolved ?? "";
+                    _tritonWriteUtc = wt;
+                    _tritonMask = mask;
+                }
+            }
+        }
+
+        private static string ResolveActiveAppKey(string steamRoot, string fgExe, int fgPid)
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(@"Software\Valve\Steam"))
+                {
+                    if (k != null)
+                    {
+                        object v = k.GetValue("RunningAppID");
+                        int appId = 0;
+                        if (v is int) appId = (int)v;
+                        else if (v != null) int.TryParse(v.ToString(), out appId);
+                        if (appId > 0) return appId.ToString(CultureInfo.InvariantCulture);
+                    }
+                }
+            }
+            catch { }
+
+            if (fgPid > 0 && !string.IsNullOrEmpty(fgExe) && ProcessHasSteamOverlay(fgPid))
+            {
+                string normExe = NormalizeAlnum(Path.GetFileNameWithoutExtension(fgExe));
+                if (normExe.Length >= 3)
+                {
+                    string cfgRoot = Path.Combine(steamRoot, @"steamapps\common\Steam Controller Configs");
+                    if (Directory.Exists(cfgRoot))
+                    {
+                        try
+                        {
+                            string[] userDirs = Directory.GetDirectories(cfgRoot);
+                            for (int u = 0; u < userDirs.Length; u++)
+                            {
+                                string cdir = Path.Combine(userDirs[u], "config");
+                                if (!Directory.Exists(cdir)) continue;
+                                string[] appDirs = Directory.GetDirectories(cdir);
+                                for (int i = 0; i < appDirs.Length; i++)
+                                {
+                                    string name = Path.GetFileName(appDirs[i]);
+                                    int dummy;
+                                    if (int.TryParse(name, out dummy)) continue;
+                                    string normFolder = NormalizeAlnum(name);
+                                    if (normFolder.Length >= 3 &&
+                                        (normFolder == normExe || normFolder.Contains(normExe) || normExe.Contains(normFolder)))
+                                    {
+                                        return name;
+                                    }
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+
+            return "413080";
+        }
+
+        private static bool ProcessHasSteamOverlay(int pid)
+        {
+            try
+            {
+                using (Process p = Process.GetProcessById(pid))
+                {
+                    ProcessModuleCollection mods = p.Modules;
+                    for (int i = 0; i < mods.Count; i++)
+                    {
+                        string mn = mods[i].ModuleName ?? "";
+                        if (mn.IndexOf("GameOverlayRenderer", StringComparison.OrdinalIgnoreCase) >= 0)
+                            return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static string NormalizeAlnum(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = char.ToLowerInvariant(s[i]);
+                if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) sb.Append(c);
+            }
+            return sb.ToString();
+        }
+
+        private static string ResolveProfilePath(string steamRoot, string appKey, bool isNeptune)
+        {
+            string ctrlFile = isNeptune ? "controller_neptune.vdf" : "controller_triton.vdf";
+            string cfgSetFile = isNeptune ? "configset_controller_neptune.vdf" : "configset_controller_triton.vdf";
+            string altCtrlFile = isNeptune ? "controller_triton.vdf" : "controller_neptune.vdf";
+            string altCfgSetFile = isNeptune ? "configset_controller_triton.vdf" : "configset_controller_neptune.vdf";
+
+            string cfgRoot = Path.Combine(steamRoot, @"steamapps\common\Steam Controller Configs");
+            if (Directory.Exists(cfgRoot))
+            {
+                try
+                {
+                    string[] userDirs = Directory.GetDirectories(cfgRoot);
+                    for (int i = 0; i < userDirs.Length; i++)
+                    {
+                        string cdir = Path.Combine(userDirs[i], "config");
+                        if (!Directory.Exists(cdir)) continue;
+
+                        string direct = Path.Combine(Path.Combine(cdir, appKey), ctrlFile);
+                        if (File.Exists(direct)) return direct;
+
+                        string fromSet = ResolveFromConfigSet(steamRoot, cdir, Path.Combine(cdir, cfgSetFile), appKey, ctrlFile);
+                        if (!string.IsNullOrEmpty(fromSet) && File.Exists(fromSet)) return fromSet;
+
+                        string altDirect = Path.Combine(Path.Combine(cdir, appKey), altCtrlFile);
+                        if (File.Exists(altDirect)) return altDirect;
+
+                        string fromAltSet = ResolveFromConfigSet(steamRoot, cdir, Path.Combine(cdir, altCfgSetFile), appKey, altCtrlFile);
+                        if (!string.IsNullOrEmpty(fromAltSet) && File.Exists(fromAltSet)) return fromAltSet;
+                    }
+                }
+                catch { }
+            }
+
+            return SteamDiscovery.FindSteamDesktopConfigPath(
+                isNeptune ? ControllerTypes.TypeSteamDeck : ControllerTypes.TypeSteamController);
+        }
+
+        private static string ResolveFromConfigSet(string steamRoot, string configDir, string cfgSetPath, string appKey, string ctrlFile)
+        {
+            if (!File.Exists(cfgSetPath)) return "";
+            try
+            {
+                VdfNode root = VdfCodec.Parse(File.ReadAllText(cfgSetPath, Encoding.UTF8));
+                VdfNode cc = root.Get("controller_config");
+                if (cc == null) return "";
+                VdfNode entry = cc.Get(appKey);
+                if (entry == null) return "";
+
+                string autosave = entry.GetString("autosave", "");
+                if (autosave == "1")
+                {
+                    string p = Path.Combine(Path.Combine(configDir, appKey), ctrlFile);
+                    if (File.Exists(p)) return p;
+                }
+
+                string workshopId = entry.GetString("workshop", "");
+                if (!string.IsNullOrEmpty(workshopId))
+                {
+                    string wsFolder = Path.Combine(steamRoot, @"steamapps\workshop\content\241100\" + workshopId);
+                    if (Directory.Exists(wsFolder))
+                    {
+                        string[] files = Directory.GetFiles(wsFolder, "*.*", SearchOption.AllDirectories);
+                        for (int i = 0; i < files.Length; i++)
+                        {
+                            string fn = files[i].ToLowerInvariant();
+                            if (fn.EndsWith(".vdf") || fn.EndsWith("_legacy.bin")) return files[i];
+                        }
+                    }
+                }
+
+                string template = entry.GetString("template", "");
+                if (!string.IsNullOrEmpty(template))
+                {
+                    string tp = Path.Combine(steamRoot, @"controller_base\templates\" + template);
+                    if (File.Exists(tp)) return tp;
+                }
+            }
+            catch { }
+            return "";
+        }
+
+        private static SteamInputUsageMask ParseProfileMask(string path, string appKey)
+        {
+            SteamInputUsageMask mask = new SteamInputUsageMask();
+            try
+            {
+                string text = File.ReadAllText(path, Encoding.UTF8);
+                VdfNode root = VdfCodec.Parse(text);
+                VdfNode cm = root.Get("controller_mappings");
+                if (cm == null) return mask;
+
+                string title = cm.GetString("title", Path.GetFileNameWithoutExtension(path));
+                mask.ActiveProfileSummary = "Steam: " + title + " (App " + appKey + ")";
+                mask.Valid = true;
+
+                Dictionary<string, VdfNode> groups = new Dictionary<string, VdfNode>(StringComparer.OrdinalIgnoreCase);
+                List<VdfNode> gList = cm.GetAll("group");
+                for (int i = 0; i < gList.Count; i++)
+                {
+                    string gid = gList[i].GetString("id", "");
+                    if (!string.IsNullOrEmpty(gid)) groups[gid] = gList[i];
+                }
+
+                List<VdfNode> presets = cm.GetAll("preset");
+                VdfNode activePreset = null;
+                for (int i = 0; i < presets.Count; i++)
+                {
+                    if (presets[i].GetString("id", "") == "0")
+                    {
+                        activePreset = presets[i];
+                        break;
+                    }
+                }
+                if (activePreset == null && presets.Count > 0) activePreset = presets[0];
+
+                bool sawSwitch = false;
+                if (activePreset != null)
+                {
+                    VdfNode gsb = activePreset.Get("group_source_bindings");
+                    if (gsb != null && gsb.Children != null)
+                    {
+                        for (int i = 0; i < gsb.Children.Count; i++)
+                        {
+                            VdfNode ch = gsb.Children[i];
+                            if (ch.IsBlock || string.IsNullOrEmpty(ch.Value)) continue;
+                            string[] parts = ch.Value.Trim().Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                            if (parts.Length < 2) continue;
+                            string source = parts[0].ToLowerInvariant();
+                            string state = parts[1].ToLowerInvariant();
+                            if (state != "active") continue;
+
+                            VdfNode grp;
+                            if (!groups.TryGetValue(ch.Key, out grp)) continue;
+                            if (source == "switch") sawSwitch = true;
+                            ApplyGroupToMask(mask, source, grp);
+                        }
+                    }
+                }
+
+                if (!sawSwitch)
+                {
+                    for (int i = 0; i < gList.Count; i++)
+                    {
+                        if (gList[i].GetString("mode", "").Equals("switches", StringComparison.OrdinalIgnoreCase))
+                            ApplyGroupToMask(mask, "switch", gList[i]);
+                    }
+                }
+            }
+            catch { }
+            return mask;
+        }
+
+        private static bool HasActiveBindings(VdfNode inputNode)
+        {
+            if (inputNode == null || !inputNode.IsBlock) return false;
+            VdfNode acts = inputNode.Get("activators");
+            if (acts == null || acts.Children == null) return false;
+            for (int i = 0; i < acts.Children.Count; i++)
+            {
+                VdfNode act = acts.Children[i];
+                if (!act.IsBlock) continue;
+                VdfNode binds = act.Get("bindings");
+                if (binds == null || binds.Children == null) continue;
+                for (int j = 0; j < binds.Children.Count; j++)
+                {
+                    VdfNode b = binds.Children[j];
+                    if (!b.IsBlock && !string.IsNullOrEmpty(b.Value) && b.Value.Trim().Length > 0)
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool HasAnyInputBinding(VdfNode inputs)
+        {
+            if (inputs == null || inputs.Children == null) return false;
+            for (int i = 0; i < inputs.Children.Count; i++)
+            {
+                if (HasActiveBindings(inputs.Children[i])) return true;
+            }
+            return false;
+        }
+
+        private static void CheckBtn(SteamInputUsageMask mask, VdfNode inputs, string key, uint flag)
+        {
+            if (inputs == null) return;
+            if (HasActiveBindings(inputs.Get(key))) mask.ClaimedButtons |= flag;
+        }
+
+        private static void ApplyGroupToMask(SteamInputUsageMask mask, string source, VdfNode grp)
+        {
+            string mode = grp.GetString("mode", "").ToLowerInvariant();
+            if (mode == "disabled" || mode == "none") return;
+
+            VdfNode inputs = grp.Get("inputs");
+            VdfNode settings = grp.Get("settings");
+
+            if (source == "switch")
+            {
+                CheckBtn(mask, inputs, "button_escape", Protocol.BtnView);
+                CheckBtn(mask, inputs, "button_menu", Protocol.BtnMenu);
+                CheckBtn(mask, inputs, "left_bumper", Protocol.BtnL1);
+                CheckBtn(mask, inputs, "right_bumper", Protocol.BtnR1);
+                CheckBtn(mask, inputs, "button_back_left", Protocol.BtnL4);
+                CheckBtn(mask, inputs, "button_back_right", Protocol.BtnR4);
+                CheckBtn(mask, inputs, "button_back_left_upper", Protocol.BtnL4);
+                CheckBtn(mask, inputs, "button_back_right_upper", Protocol.BtnR4);
+                CheckBtn(mask, inputs, "button_back_left_lower", Protocol.BtnL5);
+                CheckBtn(mask, inputs, "button_back_right_lower", Protocol.BtnR5);
+                CheckBtn(mask, inputs, "button_capture", Protocol.BtnQam);
+                CheckBtn(mask, inputs, "left_stick_click", Protocol.BtnL3);
+                CheckBtn(mask, inputs, "right_stick_click", Protocol.BtnR3);
+            }
+            else if (source == "button_diamond")
+            {
+                CheckBtn(mask, inputs, "button_a", Protocol.BtnA);
+                CheckBtn(mask, inputs, "button_b", Protocol.BtnB);
+                CheckBtn(mask, inputs, "button_x", Protocol.BtnX);
+                CheckBtn(mask, inputs, "button_y", Protocol.BtnY);
+                if (mode == "dpad")
+                {
+                    CheckBtn(mask, inputs, "dpad_north", Protocol.BtnY);
+                    CheckBtn(mask, inputs, "dpad_south", Protocol.BtnA);
+                    CheckBtn(mask, inputs, "dpad_west", Protocol.BtnX);
+                    CheckBtn(mask, inputs, "dpad_east", Protocol.BtnB);
+                }
+            }
+            else if (source == "dpad")
+            {
+                CheckBtn(mask, inputs, "dpad_north", Protocol.BtnDpadUp);
+                CheckBtn(mask, inputs, "dpad_south", Protocol.BtnDpadDown);
+                CheckBtn(mask, inputs, "dpad_west", Protocol.BtnDpadLeft);
+                CheckBtn(mask, inputs, "dpad_east", Protocol.BtnDpadRight);
+            }
+            else if (source == "left_trigger")
+            {
+                bool hasEdge = inputs != null && HasActiveBindings(inputs.Get("edge"));
+                bool hasClick = inputs != null && HasActiveBindings(inputs.Get("click"));
+                int outTrig = settings != null ? settings.GetInt("output_trigger", 1) : 1;
+                if (hasEdge || (mode == "trigger" && outTrig != 0)) mask.LeftTriggerAnalog = true;
+                if (hasClick) mask.ClaimedButtons |= Protocol.BtnLeftTrigClick;
+            }
+            else if (source == "right_trigger")
+            {
+                bool hasEdge = inputs != null && HasActiveBindings(inputs.Get("edge"));
+                bool hasClick = inputs != null && HasActiveBindings(inputs.Get("click"));
+                int outTrig = settings != null ? settings.GetInt("output_trigger", 2) : 2;
+                if (hasEdge || (mode == "trigger" && outTrig != 0)) mask.RightTriggerAnalog = true;
+                if (hasClick) mask.ClaimedButtons |= Protocol.BtnRightTrigClick;
+            }
+            else if (source == "joystick" || source == "left_joystick")
+            {
+                bool activeMode = IsAnalogOrMenuMode(mode);
+                if (activeMode || HasDirectionalBinding(inputs)) mask.LeftStickAxes = true;
+                CheckBtn(mask, inputs, "click", Protocol.BtnL3);
+                CheckBtn(mask, inputs, "touch", Protocol.BtnLeftStickTouch);
+            }
+            else if (source == "right_joystick")
+            {
+                bool activeMode = IsAnalogOrMenuMode(mode);
+                if (activeMode || HasDirectionalBinding(inputs)) mask.RightStickAxes = true;
+                CheckBtn(mask, inputs, "click", Protocol.BtnR3);
+                CheckBtn(mask, inputs, "touch", Protocol.BtnRightStickTouch);
+            }
+            else if (source == "left_trackpad")
+            {
+                if (IsAnalogOrMenuMode(mode) || mode == "single_button" || HasAnyInputBinding(inputs))
+                    mask.LeftPadSurface = true;
+                CheckBtn(mask, inputs, "click", Protocol.BtnLeftPadClick);
+                CheckBtn(mask, inputs, "touch", Protocol.BtnLeftPadTouch);
+            }
+            else if (source == "right_trackpad")
+            {
+                if (IsAnalogOrMenuMode(mode) || mode == "single_button" || HasAnyInputBinding(inputs))
+                    mask.RightPadSurface = true;
+                CheckBtn(mask, inputs, "click", Protocol.BtnRightPadClick);
+                CheckBtn(mask, inputs, "touch", Protocol.BtnRightPadTouch);
+            }
+            else if (source == "gyro")
+            {
+                mask.GyroActive = true;
+                int gb = settings != null ? settings.GetInt("gyro_button", -1) : -1;
+                switch (gb)
+                {
+                    case 1: case 3: mask.LeftTriggerAnalog = true; break;
+                    case 2: case 4: mask.RightTriggerAnalog = true; break;
+                    case 5: mask.ClaimedButtons |= Protocol.BtnLeftPadTouch; break;
+                    case 6: mask.ClaimedButtons |= Protocol.BtnRightPadTouch; break;
+                    case 7: mask.ClaimedButtons |= Protocol.BtnL1; break;
+                    case 8: mask.ClaimedButtons |= Protocol.BtnR1; break;
+                    case 9: mask.ClaimedButtons |= Protocol.BtnL4; break;
+                    case 10: mask.ClaimedButtons |= Protocol.BtnR4; break;
+                    case 15: mask.ClaimedButtons |= Protocol.BtnRightStickTouch; break;
+                    case 16: mask.ClaimedButtons |= Protocol.BtnLeftStickTouch; break;
+                }
+            }
+        }
+
+        private static bool IsAnalogOrMenuMode(string mode)
+        {
+            return mode == "absolute_mouse" ||
+                   mode == "relative_mouse" ||
+                   mode == "mouse_joystick" ||
+                   mode == "joystick_move" ||
+                   mode == "joystick_mouse" ||
+                   mode == "joystick_camera" ||
+                   mode == "mouse_region" ||
+                   mode == "flickstick" ||
+                   mode == "scrollwheel" ||
+                   mode == "touch_menu" ||
+                   mode == "radial_menu" ||
+                   mode == "hotbar" ||
+                   mode == "dpad";
+        }
+
+        private static bool HasDirectionalBinding(VdfNode inputs)
+        {
+            if (inputs == null) return false;
+            return HasActiveBindings(inputs.Get("dpad_north")) ||
+                   HasActiveBindings(inputs.Get("dpad_south")) ||
+                   HasActiveBindings(inputs.Get("dpad_east")) ||
+                   HasActiveBindings(inputs.Get("dpad_west")) ||
+                   HasActiveBindings(inputs.Get("edge"));
         }
     }
 }

@@ -297,6 +297,7 @@ namespace SCXInputBridge
                 sb.Append(",\"mouse\":").Append(MiniJson.Esc(t.Mouse.ToString()));
                 sb.Append(",\"actionSetName\":").Append(MiniJson.Esc(t.ActionSetName ?? ""));
                 sb.Append(",\"actionSetHold\":").Append(t.ActionSetHold ? "true" : "false");
+                sb.Append(",\"auxButton\":").Append(t.AuxButton.ToString(CultureInfo.InvariantCulture));
                 sb.Append("}}");
             }
             sb.Append("]}");
@@ -310,6 +311,7 @@ namespace SCXInputBridge
             sb.Append(",\"thresholdStyle\":").Append(MiniJson.Esc(t.ThresholdStyle.ToString()));
             sb.Append(",\"fullPullStyle\":").Append(MiniJson.Esc(t.FullPullStyle.ToString()));
             sb.Append(",\"haptic\":").Append(MiniJson.Esc(t.Haptic.ToString()));
+            sb.Append(",\"auxAxis\":").Append(MiniJson.Esc(t.AuxAxis.ToString()));
             sb.Append(",\"softPull\":"); WriteBinding(sb, t.SoftPull);
             sb.Append(",\"fullPull\":"); WriteBinding(sb, t.FullPull);
             sb.Append('}');
@@ -330,6 +332,8 @@ namespace SCXInputBridge
             sb.Append(",\"overlap8Way\":").Append(s.Overlap8Way ? "true" : "false");
             sb.Append(",\"outerRingRadius\":").Append(s.OuterRingRadius.ToString("0.000", CultureInfo.InvariantCulture));
             sb.Append(",\"haptic\":").Append(MiniJson.Esc(s.Haptic.ToString()));
+            sb.Append(",\"auxAxisX\":").Append(MiniJson.Esc(s.AuxAxisX.ToString()));
+            sb.Append(",\"auxAxisY\":").Append(MiniJson.Esc(s.AuxAxisY.ToString()));
             sb.Append(",\"dirUp\":"); WriteBinding(sb, s.DirUp);
             sb.Append(",\"dirDown\":"); WriteBinding(sb, s.DirDown);
             sb.Append(",\"dirLeft\":"); WriteBinding(sb, s.DirLeft);
@@ -355,6 +359,12 @@ namespace SCXInputBridge
             sb.Append(",\"scrollStyle\":").Append(MiniJson.Esc(p.ScrollStyle.ToString()));
             sb.Append(",\"scrollSensitivity\":").Append(p.ScrollSensitivity.ToString("0.000", CultureInfo.InvariantCulture));
             sb.Append(",\"haptic\":").Append(MiniJson.Esc(p.Haptic.ToString()));
+            sb.Append(",\"auxStyle\":").Append(MiniJson.Esc(p.AuxStyle.ToString()));
+            sb.Append(",\"auxAxisX\":").Append(MiniJson.Esc(p.AuxAxisX.ToString()));
+            sb.Append(",\"auxAxisY\":").Append(MiniJson.Esc(p.AuxAxisY.ToString()));
+            sb.Append(",\"auxForceAxis\":").Append(MiniJson.Esc(p.AuxForceAxis.ToString()));
+            sb.Append(",\"auxClickCenters\":").Append(p.AuxClickCenters ? "true" : "false");
+            sb.Append(",\"auxGridStartButton\":").Append(p.AuxGridStartButton.ToString(CultureInfo.InvariantCulture));
             sb.Append(",\"clickAction\":"); WriteBinding(sb, p.ClickAction);
             sb.Append(",\"touchAction\":"); WriteBinding(sb, p.TouchAction);
             sb.Append(",\"doubleTapAction\":"); WriteBinding(sb, p.DoubleTapAction);
@@ -381,6 +391,8 @@ namespace SCXInputBridge
             sb.Append(",\"triggerDampening\":").Append(g.TriggerDampening.ToString("0.000", CultureInfo.InvariantCulture));
             sb.Append(",\"deadzoneDps\":").Append(g.DeadzoneDps.ToString("0.00", CultureInfo.InvariantCulture));
             sb.Append(",\"haptic\":").Append(MiniJson.Esc(g.Haptic.ToString()));
+            sb.Append(",\"auxAxisX\":").Append(MiniJson.Esc(g.AuxAxisX.ToString()));
+            sb.Append(",\"auxAxisY\":").Append(MiniJson.Esc(g.AuxAxisY.ToString()));
             sb.Append('}');
         }
 
@@ -466,6 +478,7 @@ namespace SCXInputBridge
                     ae.Target.Mouse = MiniJson.ParseEnum(td, "mouse", MouseAction.None);
                     ae.Target.ActionSetName = MiniJson.Str(td, "actionSetName", "");
                     ae.Target.ActionSetHold = MiniJson.Bool(td, "actionSetHold", false);
+                    ae.Target.AuxButton = Math.Max(0, Math.Min(64, MiniJson.Int(td, "auxButton", 0)));
                 }
                 b.Activators.Add(ae);
             }
@@ -482,6 +495,7 @@ namespace SCXInputBridge
             t.ThresholdStyle = MiniJson.ParseEnum(d, "thresholdStyle", TriggerThresholdStyle.Simple);
             t.FullPullStyle = MiniJson.ParseEnum(d, "fullPullStyle", TriggerFullPullStyle.HipFire);
             t.Haptic = MiniJson.ParseEnum(d, "haptic", HapticStrength.Off);
+            t.AuxAxis = MiniJson.ParseEnum(d, "auxAxis", defMode == TriggerAnalogMode.RightTrigger ? AuxAxisId.Dial : AuxAxisId.Slider);
             t.SoftPull = ReadBinding(MiniJson.Obj(d, "softPull"));
             t.FullPull = ReadBinding(MiniJson.Obj(d, "fullPull"));
             return t;
@@ -503,6 +517,8 @@ namespace SCXInputBridge
             s.Overlap8Way = MiniJson.Bool(d, "overlap8Way", true);
             s.OuterRingRadius = Math.Max(0.4, Math.Min(1.0, MiniJson.Num(d, "outerRingRadius", 0.85)));
             s.Haptic = MiniJson.ParseEnum(d, "haptic", HapticStrength.Off);
+            s.AuxAxisX = MiniJson.ParseEnum(d, "auxAxisX", defRight ? AuxAxisId.Z : AuxAxisId.X);
+            s.AuxAxisY = MiniJson.ParseEnum(d, "auxAxisY", defRight ? AuxAxisId.Rx : AuxAxisId.Y);
             s.DirUp = ReadBinding(MiniJson.Obj(d, "dirUp"));
             s.DirDown = ReadBinding(MiniJson.Obj(d, "dirDown"));
             s.DirLeft = ReadBinding(MiniJson.Obj(d, "dirLeft"));
@@ -529,6 +545,12 @@ namespace SCXInputBridge
             p.ScrollStyle = MiniJson.ParseEnum(d, "scrollStyle", ScrollMode.Circular);
             p.ScrollSensitivity = Math.Max(0.2, Math.Min(3.0, MiniJson.Num(d, "scrollSensitivity", 1.0)));
             p.Haptic = MiniJson.ParseEnum(d, "haptic", HapticStrength.Medium);
+            p.AuxStyle = MiniJson.ParseEnum(d, "auxStyle", AuxPadStyle.SpringCenter);
+            p.AuxAxisX = MiniJson.ParseEnum(d, "auxAxisX", defRight ? AuxAxisId.Z : AuxAxisId.X);
+            p.AuxAxisY = MiniJson.ParseEnum(d, "auxAxisY", defRight ? AuxAxisId.Rx : AuxAxisId.Y);
+            p.AuxForceAxis = MiniJson.ParseEnum(d, "auxForceAxis", AuxAxisId.None);
+            p.AuxClickCenters = MiniJson.Bool(d, "auxClickCenters", true);
+            p.AuxGridStartButton = Math.Max(1, Math.Min(56, MiniJson.Int(d, "auxGridStartButton", defRight ? 26 : 17)));
             p.ClickAction = ReadBinding(MiniJson.Obj(d, "clickAction"));
             p.TouchAction = ReadBinding(MiniJson.Obj(d, "touchAction"));
             p.DoubleTapAction = ReadBinding(MiniJson.Obj(d, "doubleTapAction"));
@@ -556,6 +578,8 @@ namespace SCXInputBridge
             g.TriggerDampening = Math.Max(0.0, Math.Min(0.9, MiniJson.Num(d, "triggerDampening", 0.0)));
             g.DeadzoneDps = Math.Max(0.0, Math.Min(15.0, MiniJson.Num(d, "deadzoneDps", 1.5)));
             g.Haptic = MiniJson.ParseEnum(d, "haptic", HapticStrength.Off);
+            g.AuxAxisX = MiniJson.ParseEnum(d, "auxAxisX", AuxAxisId.Rz);
+            g.AuxAxisY = MiniJson.ParseEnum(d, "auxAxisY", AuxAxisId.Ry);
             return g;
         }
     }
@@ -1108,6 +1132,10 @@ namespace SCXInputBridge
                 sb.Append(",\"vigemName\":").Append(MiniJson.Esc(dv.VigemName));
                 sb.Append(",\"vigemSuppressedByExternal\":").Append(dv.VigemSuppressedByExternal ? "true" : "false");
                 sb.Append(",\"nativeSteamInput\":").Append(dv.NativeSteamInputActive ? "true" : "false");
+                sb.Append(",\"auxJoystickActive\":").Append(dv.AuxJoystickActive ? "true" : "false");
+                sb.Append(",\"auxJoystickName\":").Append(MiniJson.Esc(dv.AuxJoystickName ?? ""));
+                sb.Append(",\"outAuxButtons\":").Append(dv.OutAuxButtons.ToString(CultureInfo.InvariantCulture));
+                sb.Append(",\"steamFilterSummary\":").Append(MiniJson.Esc(dv.SteamFilterSummary ?? ""));
                 sb.Append(",\"externalFlagFromRemote\":").Append(dv.ExternalFlagFromRemote ? "true" : "false");
                 sb.Append(",\"standaloneDesktop\":").Append(dv.StandaloneDesktop ? "true" : "false");
                 sb.Append(",\"desktopActiveNow\":").Append(dv.DesktopActiveNow ? "true" : "false");

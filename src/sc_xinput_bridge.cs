@@ -327,26 +327,36 @@ namespace SCXInputBridge
 
         public static string GetForegroundProcessExeName()
         {
+            string exe;
+            int pid;
+            GetForegroundProcessInfo(out exe, out pid);
+            return exe;
+        }
+
+        public static void GetForegroundProcessInfo(out string exeName, out int pidOut)
+        {
+            exeName = "";
+            pidOut = 0;
             try
             {
                 IntPtr hwnd = GetForegroundWindow();
-                if (hwnd == IntPtr.Zero) return "";
+                if (hwnd == IntPtr.Zero) return;
                 uint pid;
                 GetWindowThreadProcessId(hwnd, out pid);
-                if (pid == 0) return "";
+                if (pid == 0) return;
+                pidOut = unchecked((int)pid);
                 IntPtr hProc = OpenProcess(0x1000u, false, pid);
-                if (hProc == IntPtr.Zero) return "";
+                if (hProc == IntPtr.Zero) return;
                 try
                 {
                     System.Text.StringBuilder sb = new System.Text.StringBuilder(512);
                     uint cap = (uint)sb.Capacity;
                     if (QueryFullProcessImageNameW(hProc, 0, sb, ref cap))
-                        return Path.GetFileName(sb.ToString()).ToLowerInvariant();
+                        exeName = Path.GetFileName(sb.ToString()).ToLowerInvariant();
                 }
                 finally { CloseHandle(hProc); }
             }
             catch { }
-            return "";
         }
 
         public static void SendMouseMove(int dx, int dy)
@@ -431,6 +441,7 @@ namespace SCXInputBridge
 
         public const byte FlagHidConnected = 0x01;
         public const byte FlagSteamYielded = 0x02;
+        public const byte FlagWantRawNeptune = 0x04;
         public const byte FlagVigemPlugged = 0x08;
         public const byte FlagHasStateData = 0x10;
         public const byte FlagExternalXInputActive = 0x20;
@@ -1339,6 +1350,7 @@ namespace SCXInputBridge
         public bool RemoteDeckEnabled { get; private set; }
         public string RemoteDeckPin { get; private set; }
         public RemoteViGEmMode RemoteDeckViGEmMode { get; private set; }
+        public bool EnableLegacyUdpServer { get; private set; }
         private readonly Dictionary<string, string> _deviceProfiles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         public SettingsStore(string _ignoredExeDir)
@@ -1363,6 +1375,7 @@ namespace SCXInputBridge
             RemoteDeckEnabled = true;
             RemoteDeckPin = "";
             RemoteDeckViGEmMode = RemoteViGEmMode.Auto;
+            EnableLegacyUdpServer = false;
             Load();
         }
 
@@ -1431,6 +1444,11 @@ namespace SCXInputBridge
                             RemoteViGEmMode vm;
                             if (Enum.TryParse(val, true, out vm)) RemoteDeckViGEmMode = vm;
                         }
+                        else if (key.Equals("enable_legacy_udp_server", StringComparison.OrdinalIgnoreCase) ||
+                                 key.Equals("EnableLegacyUdpServer", StringComparison.OrdinalIgnoreCase))
+                        {
+                            EnableLegacyUdpServer = ParseBool(val);
+                        }
                         else if (key.StartsWith("DeviceProfile.", StringComparison.OrdinalIgnoreCase))
                         {
                             string devId = key.Substring("DeviceProfile.".Length).Trim();
@@ -1470,7 +1488,8 @@ namespace SCXInputBridge
                         "AutoSwitchProfiles=" + (AutoSwitchProfiles ? "1" : "0"),
                         "RemoteDeckEnabled=" + (RemoteDeckEnabled ? "1" : "0"),
                         "RemoteDeckPin=" + (RemoteDeckPin ?? ""),
-                        "RemoteDeckViGEmMode=" + RemoteDeckViGEmMode.ToString()
+                        "RemoteDeckViGEmMode=" + RemoteDeckViGEmMode.ToString(),
+                        "enable_legacy_udp_server=" + (EnableLegacyUdpServer ? "1" : "0")
                     };
                     foreach (KeyValuePair<string, string> kv in _deviceProfiles)
                     {
@@ -1499,6 +1518,7 @@ namespace SCXInputBridge
         public void SetRemoteDeckEnabled(bool v) { lock (_lock) { RemoteDeckEnabled = v; } Save(); }
         public void SetRemoteDeckPin(string pin) { lock (_lock) { RemoteDeckPin = pin ?? ""; } Save(); }
         public void SetRemoteDeckViGEmMode(RemoteViGEmMode v) { lock (_lock) { RemoteDeckViGEmMode = v; } Save(); }
+        public void SetEnableLegacyUdpServer(bool v) { lock (_lock) { EnableLegacyUdpServer = v; } Save(); }
 
         public string GetProfileForDevice(string deviceId, string controllerType)
         {
@@ -2043,6 +2063,7 @@ namespace SCXInputBridge
             public readonly int Port;
             public UdpClient Udp;
             public Thread Thread;
+            public volatile bool Stop;
             public readonly object SubLock = new object();
             public IPEndPoint SubEp;
             public long LastSubMs = -10000;
@@ -2088,6 +2109,7 @@ namespace SCXInputBridge
         private volatile bool _testIsolate = false;
         private volatile bool _externalX360Detected = false;
         private readonly RemoteTouchInjector _remoteTouch = new RemoteTouchInjector();
+        private readonly SteamActiveProfileMonitor _steamProfileMonitor = new SteamActiveProfileMonitor();
 
         private long _lastLegacyMs = 0;
         private bool _legacyNonZero = false;
@@ -2149,8 +2171,11 @@ namespace SCXInputBridge
             _running = true;
             _lastRateMs = _sw.ElapsedMilliseconds;
 
-            StartConsumerBus(_primaryBus, "SC_UdpPrimary41955");
-            StartConsumerBus(_deckBus, "SC_UdpDeck41958");
+            if (Settings.EnableLegacyUdpServer)
+            {
+                StartConsumerBus(_primaryBus, "SC_UdpPrimary41955");
+                StartConsumerBus(_deckBus, "SC_UdpDeck41958");
+            }
 
             _watchThread = new Thread(WatcherLoop) { IsBackground = true, Name = "SC_Watcher" };
             _hidMgrThread = new Thread(HidManagerLoop) { IsBackground = true, Name = "SC_HidManager" };
@@ -2164,8 +2189,10 @@ namespace SCXInputBridge
 
         private void StartConsumerBus(ConsumerBus bus, string threadName)
         {
+            if (bus == null || bus.Udp != null) return;
             try
             {
+                bus.Stop = false;
                 bus.Udp = new UdpClient(new IPEndPoint(IPAddress.Loopback, bus.Port));
                 bus.Udp.Client.ReceiveTimeout = 50;
                 bus.Thread = new Thread(() => ConsumerUdpLoop(bus)) { IsBackground = true, Name = threadName };
@@ -2175,6 +2202,106 @@ namespace SCXInputBridge
             {
                 bus.Udp = null;
             }
+        }
+
+        private void StopConsumerBus(ConsumerBus bus)
+        {
+            if (bus == null) return;
+            bus.Stop = true;
+            UdpClient u = bus.Udp;
+            bus.Udp = null;
+            try { if (u != null) u.Close(); } catch { }
+            Thread t = bus.Thread;
+            bus.Thread = null;
+            try { if (t != null && t.IsAlive) t.Join(300); } catch { }
+        }
+
+        public void ApplyLegacyUdpServerSetting()
+        {
+            if (!_running) return;
+            if (Settings.EnableLegacyUdpServer)
+            {
+                StartConsumerBus(_primaryBus, "SC_UdpPrimary41955");
+                StartConsumerBus(_deckBus, "SC_UdpDeck41958");
+            }
+            else
+            {
+                StopConsumerBus(_primaryBus);
+                StopConsumerBus(_deckBus);
+            }
+        }
+
+        private void EnsureSessionAuxAttached(ControllerSession sess)
+        {
+            if (sess == null || !VirtualAuxHidUsbipDevice.IsUsbipAvailable) return;
+            VirtualAuxHidUsbipDevice aux;
+            lock (sess.StateLock)
+            {
+                if (sess.AuxJoystick == null)
+                    sess.AuxJoystick = new VirtualAuxHidUsbipDevice(sess.Kind == ControllerKind.SteamDeck, sess.DeviceId);
+                aux = sess.AuxJoystick;
+            }
+            aux.EnsureAttached();
+        }
+
+        private void PushSessionAuxFromRuntime(ControllerSession sess, long nowMs, string filterSummary)
+        {
+            short[] axes = new short[8];
+            ulong btns;
+            sess.Runtime.CopyAuxOutput(axes, out btns);
+            VirtualAuxHidUsbipDevice aux;
+            lock (sess.StateLock)
+            {
+                Buffer.BlockCopy(axes, 0, sess.LastAuxAxes, 0, 16);
+                sess.LastAuxButtons = btns;
+                sess.SteamFilterSummary = filterSummary ?? "";
+                aux = sess.AuxJoystick;
+            }
+            if (aux != null) aux.PushState(axes, btns, nowMs);
+        }
+
+        private void PushSessionAuxNeutral(ControllerSession sess, long nowMs, string filterSummary)
+        {
+            short[] zeros = new short[8];
+            VirtualAuxHidUsbipDevice aux;
+            lock (sess.StateLock)
+            {
+                Array.Clear(sess.LastAuxAxes, 0, 8);
+                sess.LastAuxButtons = 0UL;
+                sess.SteamFilterSummary = filterSummary ?? "";
+                aux = sess.AuxJoystick;
+            }
+            if (aux != null) aux.PushState(zeros, 0UL, nowMs);
+        }
+
+        private ControllerProfile ResolveActiveProfileForSession(ControllerSession sess)
+        {
+            string autoId;
+            lock (sess.StateLock) autoId = sess.AutoMatchedProfileId;
+            string pid = autoId ?? Settings.GetProfileForDevice(sess.DeviceId, sess.ControllerType);
+            return Profiles.GetById(pid);
+        }
+
+        private void DriveSessionAuxOnly(ControllerSession sess, ControllerProfile auxProf, ref TritonState auxSt, long nowMs, string filterSummary)
+        {
+            uint prevBtns;
+            lock (sess.StateLock) prevBtns = sess.PrevRawBtns;
+            ushort dummyBtns;
+            byte dummyLt, dummyRt;
+            short dummyLx, dummyLy, dummyRx, dummyRy;
+            sess.Runtime.Process(
+                auxProf,
+                ref auxSt,
+                prevBtns,
+                nowMs / 1000.0,
+                nowMs,
+                0u,
+                null,
+                null,
+                out dummyBtns, out dummyLt, out dummyRt,
+                out dummyLx, out dummyLy, out dummyRx, out dummyRy,
+                true);
+            PushSessionAuxFromRuntime(sess, nowMs, filterSummary);
         }
 
         public void EnqueueToast(string title, string subtitle, Color accent)
@@ -2809,15 +2936,20 @@ namespace SCXInputBridge
             ControllerSession primary = GetPrimarySession(false);
             bool isPrimary = (primary == sess);
 
-            // Always stream to localhost consumer buses
-            if (isPrimary)
-                PushToBus(_primaryBus, sess, ref st);
-            if (sess.Kind == ControllerKind.SteamDeck)
-                PushToBus(_deckBus, sess, ref st);
+            // Always keep the generic Aux HID Flight Joystick attached while controller is connected
+            EnsureSessionAuxAttached(sess);
+
+            // Stream to optional localhost consumer buses only when explicitly enabled
+            if (Settings.EnableLegacyUdpServer)
+            {
+                if (isPrimary)
+                    PushToBus(_primaryBus, sess, ref st);
+                if (sess.Kind == ControllerKind.SteamDeck)
+                    PushToBus(_deckBus, sess, ref st);
+            }
 
             if (wantRemoteNativeSteam)
             {
-                sess.Runtime.ReleaseAll();
                 sess.Desktop.ReleaseAll();
                 sess.ZeroPad(true);
 
@@ -2850,6 +2982,17 @@ namespace SCXInputBridge
                 }
                 vdev.EnsureAttached();
                 vdev.PushReport64(report64);
+
+                ControllerProfile userProfA = ResolveActiveProfileForSession(sess);
+                ControllerProfile auxProfA = (userProfA != null && userProfA.UsesAuxJoystick())
+                    ? userProfA
+                    : ProfilePresets.GetDefaultSteamOpenAuxProfile(true);
+                SteamInputUsageMask maskA = _steamProfileMonitor.GetMask(true);
+                TritonState auxStA = st;
+                if (maskA != null && maskA.Valid) maskA.FilterTritonState(ref auxStA);
+                else auxStA.Buttons &= ~(Protocol.BtnSteam | Protocol.BtnQam);
+                DriveSessionAuxOnly(sess, auxProfA, ref auxStA, nowMs, (maskA != null && maskA.Valid) ? maskA.ActiveProfileSummary : "Steam active");
+                lock (sess.StateLock) sess.PrevRawBtns = st.Buttons;
                 return;
             }
             else if (isRemoteDeck && sess.VirtualSteamInput != null)
@@ -2859,17 +3002,40 @@ namespace SCXInputBridge
 
             if (isRemoteDeck && suppressed)
             {
-                sess.Runtime.ReleaseAll();
                 sess.Desktop.ReleaseAll();
                 sess.ZeroPad(true);
+                ControllerProfile userProfB = ResolveActiveProfileForSession(sess);
+                ControllerProfile auxProfB = (userProfB != null && userProfB.UsesAuxJoystick())
+                    ? userProfB
+                    : ProfilePresets.GetDefaultSteamOpenAuxProfile(true);
+                TritonState auxStB = st;
+                auxStB.Buttons &= ~(Protocol.BtnA | Protocol.BtnB | Protocol.BtnX | Protocol.BtnY |
+                                    Protocol.BtnDpadUp | Protocol.BtnDpadDown | Protocol.BtnDpadLeft | Protocol.BtnDpadRight |
+                                    Protocol.BtnL1 | Protocol.BtnR1 | Protocol.BtnL3 | Protocol.BtnR3 |
+                                    Protocol.BtnView | Protocol.BtnMenu);
+                auxStB.Lsx = 0; auxStB.Lsy = 0;
+                auxStB.Rsx = 0; auxStB.Rsy = 0;
+                auxStB.TrigL = 0; auxStB.TrigR = 0;
+                DriveSessionAuxOnly(sess, auxProfB, ref auxStB, nowMs, "Streaming Aux (X360 muted)");
+                lock (sess.StateLock) sess.PrevRawBtns = st.Buttons;
                 return;
             }
 
             if (!isRemoteDeck && _steamYielded)
             {
-                sess.Runtime.ReleaseAll();
                 sess.Desktop.ReleaseAll();
                 sess.ZeroPad(true);
+                bool isDeckLocal = (sess.Kind == ControllerKind.SteamDeck);
+                ControllerProfile userProfC = ResolveActiveProfileForSession(sess);
+                ControllerProfile auxProfC = (userProfC != null && userProfC.UsesAuxJoystick())
+                    ? userProfC
+                    : ProfilePresets.GetDefaultSteamOpenAuxProfile(isDeckLocal);
+                SteamInputUsageMask maskC = _steamProfileMonitor.GetMask(isDeckLocal);
+                TritonState auxStC = st;
+                if (maskC != null && maskC.Valid) maskC.FilterTritonState(ref auxStC);
+                else auxStC.Buttons &= ~(Protocol.BtnSteam | Protocol.BtnQam);
+                DriveSessionAuxOnly(sess, auxProfC, ref auxStC, nowMs, (maskC != null && maskC.Valid) ? maskC.ActiveProfileSummary : "Steam active");
+                lock (sess.StateLock) sess.PrevRawBtns = st.Buttons;
                 return;
             }
 
@@ -2878,6 +3044,7 @@ namespace SCXInputBridge
                 sess.Runtime.ReleaseAll();
                 sess.Desktop.ReleaseAll();
                 sess.ZeroPad(false);
+                PushSessionAuxNeutral(sess, nowMs, "Test isolate");
                 return;
             }
 
@@ -2983,6 +3150,7 @@ namespace SCXInputBridge
             {
                 sess.Runtime.ReleaseAll();
                 sess.ApplyRawToX360(ref st, readDoneTicks, nowMs, SwitchMeta.TritonMaskToXusb(suppressTritonMask), true, suppressed, RecordLatencyUs);
+                PushSessionAuxNeutral(sess, nowMs, "Raw X360 client");
             }
             else
             {
@@ -3029,6 +3197,7 @@ namespace SCXInputBridge
                     out pb, out plt, out prt, out plx, out ply, out prx, out pry);
 
                 sess.SubmitX360(pb, plt, prt, plx, ply, prx, pry, nowMs, true, suppressed, RecordLatencyUs, readDoneTicks);
+                PushSessionAuxFromRuntime(sess, nowMs, "");
             }
         }
 
@@ -3220,6 +3389,7 @@ namespace SCXInputBridge
                     {
                         UdpClient u = new UdpClient(new IPEndPoint(IPAddress.Any, Protocol.DeckStreamPort));
                         u.Client.ReceiveTimeout = 100;
+                        try { u.Client.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.TypeOfService, 0xB8); } catch { }
                         lock (_remoteSendLock) _remoteDeckUdp = u;
                     }
                     catch
@@ -3264,6 +3434,8 @@ namespace SCXInputBridge
                         bool extSup = (sess != null && sess.VigemSuppressedByExternal) ||
                                       Settings.RemoteDeckViGEmMode == RemoteViGEmMode.Never;
                         if (extSup) replyFlags |= DeckPairingManager.ReplyFlagExternalX360Suppressed;
+                        if (_steamYielded && Settings.RemoteDeckViGEmMode != RemoteViGEmMode.Never && VirtualSteamDeckUsbipDevice.IsUsbipAvailable)
+                            replyFlags |= DeckPairingManager.ReplyFlagWantRawNeptune;
 
                         byte[] reply = new byte[44];
                         Buffer.BlockCopy(BitConverter.GetBytes(Protocol.MagicDeckDiscoverReply), 0, reply, 0, 4);
@@ -3299,7 +3471,8 @@ namespace SCXInputBridge
                             Buffer.BlockCopy(BitConverter.GetBytes((uint)0), 0, ack, 4, 4);
                             ack[8] = 0;
                             ack[9] = 0;
-                            ack[10] = DeckPairingManager.ReplyFlagPinRequired | DeckPairingManager.ReplyFlagIsPaired;
+                            ack[10] = (byte)(DeckPairingManager.ReplyFlagPinRequired | DeckPairingManager.ReplyFlagIsPaired |
+                                ((_steamYielded && Settings.RemoteDeckViGEmMode != RemoteViGEmMode.Never && VirtualSteamDeckUsbipDevice.IsUsbipAvailable) ? DeckPairingManager.ReplyFlagWantRawNeptune : 0));
                             ack[11] = 2;
                             byte[] hostBytes = Encoding.UTF8.GetBytes(Environment.MachineName ?? "PC");
                             Buffer.BlockCopy(hostBytes, 0, ack, 12, Math.Min(32, hostBytes.Length));
@@ -3453,7 +3626,7 @@ namespace SCXInputBridge
         private void ConsumerUdpLoop(ConsumerBus bus)
         {
             IPEndPoint remote = new IPEndPoint(IPAddress.Any, 0);
-            while (_running && bus.Udp != null)
+            while (_running && !bus.Stop && bus.Udp != null)
             {
                 long nowMs = _sw.ElapsedMilliseconds;
                 try
@@ -3578,8 +3751,16 @@ namespace SCXInputBridge
                     _externalX360Detected = ExternalX360Detector.IsExternalVirtualX360Present(our028e);
                 }
 
-                // Foreground app name once per tick
-                string fgExe = Settings.AutoSwitchProfiles ? Native.GetForegroundProcessExeName() : "";
+                // Foreground app name + Steam active profile refresh once per tick
+                string fgExe = "";
+                int fgPid = 0;
+                if (Settings.AutoSwitchProfiles || yieldNow)
+                {
+                    string tmpExe;
+                    Native.GetForegroundProcessInfo(out tmpExe, out fgPid);
+                    if (Settings.AutoSwitchProfiles) fgExe = tmpExe;
+                    if (yieldNow) _steamProfileMonitor.Refresh(tmpExe, fgPid);
+                }
 
                 // Snapshot sessions to inspect outside _sessionsLock
                 List<ControllerSession> list;
@@ -3639,6 +3820,11 @@ namespace SCXInputBridge
                         sess.Runtime.ReleaseAll();
                         sess.Desktop.ReleaseAll();
                         if (sess.VirtualSteamInput != null) sess.VirtualSteamInput.EnsureDetached();
+                        if (sess.AuxJoystick != null)
+                        {
+                            sess.AuxJoystick.ResetNeutral(nowMs);
+                            sess.AuxJoystick.EnsureDetached();
+                        }
                         sess.ZeroPad(true);
                         lock (sess.StateLock)
                         {
@@ -4706,7 +4892,7 @@ namespace SCXInputBridge
         private readonly NotifyIcon _tray;
         private readonly ToolStripMenuItem _miStatus;
         private readonly ToolStripMenuItem _miDesktop, _miGamepad;
-        private readonly ToolStripMenuItem _miTrackball, _miHaptics, _miSteam, _miToasts;
+        private readonly ToolStripMenuItem _miTrackball, _miHaptics, _miSteam, _miToasts, _miLegacyUdp;
         private readonly ToolStripMenuItem _miFricLow, _miFricMed, _miFricHigh;
         private readonly ToolStripMenuItem _miSensLow, _miSensMed, _miSensHigh;
         private readonly ToolStripMenuItem _miScrCirc, _miScrVert;
@@ -4795,6 +4981,8 @@ namespace SCXInputBridge
 
             _miSteam = new ToolStripMenuItem("Yield to Steam (Auto-Pause)");
             _miSteam.Click += (s, e) => { _engine.Settings.SetYieldToSteam(!_engine.Settings.YieldToSteam); UpdateTray(); };
+            _miLegacyUdp = new ToolStripMenuItem("Legacy Localhost UDP Server (:41955/:41958)");
+            _miLegacyUdp.Click += (s, e) => { _engine.Settings.SetEnableLegacyUdpServer(!_engine.Settings.EnableLegacyUdpServer); _engine.ApplyLegacyUdpServerSetting(); UpdateTray(); };
 
             ToolStripMenuItem miConfig = new ToolStripMenuItem("Controller Configurator & Profiles...");
             miConfig.Font = new Font(miConfig.Font, FontStyle.Bold);
@@ -4833,6 +5021,7 @@ namespace SCXInputBridge
                 subTrackpad,
                 new ToolStripSeparator(),
                 _miSteam,
+                _miLegacyUdp,
                 new ToolStripSeparator(),
                 miTester,
                 miStats,
@@ -5137,6 +5326,7 @@ namespace SCXInputBridge
             for (int i = 0; i < SwitchMeta.All.Length; i++)
                 _miSwitches[i].Checked = SwitchMeta.All[i] == curSw;
             _miSteam.Checked = _engine.Settings.YieldToSteam;
+            _miLegacyUdp.Checked = _engine.Settings.EnableLegacyUdpServer;
             _miTrackball.Checked = _engine.Settings.TrackballEnabled;
             _miHaptics.Checked = _engine.Settings.TrackpadHaptics;
             _miFricLow.Checked = _engine.Settings.TrackballFriction == FrictionPreset.Low;
