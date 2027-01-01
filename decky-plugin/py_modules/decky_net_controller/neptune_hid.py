@@ -55,7 +55,7 @@ from .protocol import (
     clamp_u16,
 )
 
-logger = logging.getLogger("deck_flight_aux.hid")
+logger = logging.getLogger("decky_net_controller.hid")
 
 NEPTUNE_HID_ID = "000028DE:00001205"
 REPORT_SIZE = 64
@@ -332,6 +332,10 @@ class NeptuneHidReader:
         st = parse_neptune_report(last_raw, self._state)
         if st is None:
             return None
+        if len(last_raw) >= 64:
+            st.raw_report = bytes(last_raw[:64])
+        else:
+            st.raw_report = bytes(last_raw) + bytes(64 - len(last_raw))
 
         now = time.monotonic()
         if (now - self._last_batt_read) >= 30.0:
@@ -367,3 +371,20 @@ class NeptuneHidReader:
             except OSError:
                 ok = False
         return ok
+
+    def send_raw_haptic_feature(self, raw64: bytes) -> bool:
+        """Forward a strictly whitelisted 64-byte Valve haptic/rumble feature report (0x8F/0xEA/0xEB)."""
+        if not self._allow_haptics or not self._rdwr or self._fd < 0:
+            return False
+        if not raw64 or len(raw64) != 64:
+            return False
+        if raw64[0] not in (0x8F, 0xEA, 0xEB):
+            return False
+        buf = bytearray(65)
+        buf[0] = 0x00  # HID report ID prefix for HIDIOCSFEATURE
+        buf[1:65] = raw64
+        try:
+            fcntl.ioctl(self._fd, _HIDIOCSFEATURE_65, buf, False)
+            return True
+        except OSError:
+            return False

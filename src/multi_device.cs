@@ -47,6 +47,7 @@ namespace SCXInputBridge
         public bool VigemSuppressedByExternal;
         public bool ExternalFlagFromRemote;
         public bool SteamYielded;
+        public bool NativeSteamInputActive;
         public bool StandaloneDesktop;
         public bool DesktopActiveNow;
         public bool AppFocused;
@@ -322,6 +323,10 @@ namespace SCXInputBridge
         public IPEndPoint RemoteEndPoint;
         public uint RemoteDeviceId;
         public TritonHidDevice HidDevice;
+        public VirtualSteamDeckUsbipDevice VirtualSteamInput;
+        public bool HasRawNeptune64;
+        public readonly byte[] LastRawNeptune64 = new byte[64];
+        public uint VirtualSeq32;
 
         public uint PrevRawBtns;
         public bool SwitchDown;
@@ -468,7 +473,8 @@ namespace SCXInputBridge
             s.ControllerType = ControllerType;
             s.Transport = Transport;
             s.TransportLabel = TransportLabel;
-            s.SteamYielded = (Transport != DeviceTransport.RemoteUdp) && steamYielded;
+            s.NativeSteamInputActive = (VirtualSteamInput != null && VirtualSteamInput.IsAttached);
+            s.SteamYielded = (Transport != DeviceTransport.RemoteUdp) ? steamYielded : s.NativeSteamInputActive;
             s.AppFocused = appFocused;
             string autoId;
             lock (StateLock)
@@ -510,6 +516,8 @@ namespace SCXInputBridge
         {
             try { Runtime.ReleaseAll(); } catch { }
             try { Desktop.ReleaseAll(); } catch { }
+            try { if (VirtualSteamInput != null) VirtualSteamInput.Dispose(); } catch { }
+            VirtualSteamInput = null;
             try { Pad.Dispose(); } catch { }
             lock (HidOpLock)
             {

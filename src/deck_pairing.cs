@@ -617,16 +617,16 @@ namespace SCXInputBridge
         {
             deviceId = 0;
             notPaired = false;
-            if (len < 68)
+            if (len != 68 && len != 132)
             {
-                if (len >= 60) deviceId = BitConverter.ToUInt32(data, 56);
+                if (len >= 16) deviceId = BitConverter.ToUInt32(data, len - 12);
                 notPaired = true;
                 return false;
             }
 
-            uint seq32 = BitConverter.ToUInt32(data, 52);
-            deviceId = BitConverter.ToUInt32(data, 56);
-            ulong gotTag = BitConverter.ToUInt64(data, 60);
+            uint seq32 = BitConverter.ToUInt32(data, len - 16);
+            deviceId = BitConverter.ToUInt32(data, len - 12);
+            ulong gotTag = BitConverter.ToUInt64(data, len - 8);
 
             byte[] keyCopy;
             lock (_lock)
@@ -640,7 +640,7 @@ namespace SCXInputBridge
                 keyCopy = info.PairKey;
             }
 
-            byte[] mac = ComputeHmacSha256(keyCopy, data, 0, 60);
+            byte[] mac = ComputeHmacSha256(keyCopy, data, 0, len - 8);
             ulong expectedTag = BitConverter.ToUInt64(mac, 0);
             if (expectedTag != gotTag) return false;
 

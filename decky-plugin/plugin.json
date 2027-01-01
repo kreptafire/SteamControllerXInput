@@ -1,10 +1,10 @@
 {
-  "name": "Deck Flight Aux",
+  "name": "DeckyNetController",
   "author": "Mithun",
   "flags": ["root"],
   "api_version": 1,
   "publish": {
     "tags": ["controller", "flight-sim", "hotas", "joystick", "udp", "vigem"],
-    "description": "Non-intrusive extra HID flight joystick (independent trackpad axes + 64 generic buttons) and low-latency UDP bridge to SteamControllerXInput on PC."
+    "description": "DeckyNetController: non-intrusive extra HID flight joystick (independent trackpad axes + 64 generic buttons) and PIN-authenticated UDP & native Steam Input bridge to SteamControllerXInput on PC."
   }
 }

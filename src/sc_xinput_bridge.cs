@@ -423,8 +423,10 @@ namespace SCXInputBridge
 
         public const uint MagicDeckDiscover = 0x53434430;      // "SCD0"
         public const uint MagicDeckDiscoverReply = 0x53434431; // "SCD1"
-        public const uint MagicDeckFrame = 0x53434432;         // "SCD2"
-        public const uint MagicDeckBye = 0x53434434;           // "SCD4"
+        public const uint MagicDeckFrame = 0x53434432;         // "SCD2" (68 B)
+        public const uint MagicDeckFrameRaw = 0x53434433;      // "SCD3" (132 B, includes raw 64B Neptune HID)
+        public const uint MagicDeckBye = 0x53434434;           // "SCD4" (20 B)
+        public const uint MagicDeckHapticRaw = 0x53434448;     // "SCDH" (68 B, PC->Deck raw 64B Valve haptic/rumble)
 
         public const byte FlagHidConnected = 0x01;
         public const byte FlagSteamYielded = 0x02;
@@ -2508,6 +2510,21 @@ namespace SCXInputBridge
             }
         }
 
+        public void SendRemoteDeckRawHapticFeature(IPEndPoint ep, byte[] feat64)
+        {
+            if (ep == null || feat64 == null || feat64.Length < 64) return;
+            byte op = feat64[0];
+            // Strictly whitelist tactile feedback opcodes only; never send config opcodes (0x81/0x85/0x87/etc.) to Deck.
+            if (op != 0x8F && op != 0xEA && op != 0xEB) return;
+            byte[] pkt = new byte[68];
+            Buffer.BlockCopy(BitConverter.GetBytes(Protocol.MagicDeckHapticRaw), 0, pkt, 0, 4);
+            Buffer.BlockCopy(feat64, 0, pkt, 4, 64);
+            lock (_remoteSendLock)
+            {
+                try { if (_remoteDeckUdp != null) _remoteDeckUdp.Send(pkt, pkt.Length, ep); } catch { }
+            }
+        }
+
         public void TriggerTestHaptic(byte side, byte cmd, sbyte gainDb)
         {
             TriggerTestHaptic(side, cmd, gainDb, null);
@@ -2762,6 +2779,7 @@ namespace SCXInputBridge
             }
 
             bool wasConnected;
+            bool standaloneDesktopNow;
             lock (sess.StateLock)
             {
                 wasConnected = sess.Connected;
@@ -2771,10 +2789,18 @@ namespace SCXInputBridge
                 sess.LastRawState = st;
                 sess.PacketCountWindow++;
                 sess.VigemSuppressedByExternal = suppressed;
+                standaloneDesktopNow = sess.StandaloneDesktop;
             }
 
+            bool wantRemoteNativeSteam = isRemoteDeck && _steamYielded && !_testIsolate && !standaloneDesktopNow && VirtualSteamDeckUsbipDevice.IsUsbipAvailable;
+
             if (!wasConnected && isRemoteDeck)
-                EnqueueToast(sess.DisplayName + " Connected", suppressed ? "Augmented UDP active (Apollo/Sunshine 360)" : "Steam Deck (Xinput) ready", Color.FromArgb(56, 189, 248));
+            {
+                string connMsg = wantRemoteNativeSteam
+                    ? "Native Steam Input (28DE:1205) active"
+                    : (suppressed ? "Augmented UDP active (Apollo/Sunshine 360)" : "Steam Deck (Xinput) ready");
+                EnqueueToast(sess.DisplayName + " Connected", connMsg, Color.FromArgb(56, 189, 248));
+            }
 
             ControllerSession primary = GetPrimarySession(false);
             bool isPrimary = (primary == sess);
@@ -2784,6 +2810,48 @@ namespace SCXInputBridge
                 PushToBus(_primaryBus, sess, ref st);
             if (sess.Kind == ControllerKind.SteamDeck)
                 PushToBus(_deckBus, sess, ref st);
+
+            if (wantRemoteNativeSteam)
+            {
+                sess.Runtime.ReleaseAll();
+                sess.Desktop.ReleaseAll();
+                sess.ZeroPad(true);
+
+                VirtualSteamDeckUsbipDevice vdev;
+                byte[] report64 = new byte[64];
+                lock (sess.StateLock)
+                {
+                    if (sess.VirtualSteamInput == null)
+                    {
+                        ControllerSession capSess = sess;
+                        sess.VirtualSteamInput = new VirtualSteamDeckUsbipDevice(
+                            sess.RemoteDeviceId,
+                            feat =>
+                            {
+                                IPEndPoint rep;
+                                lock (capSess.StateLock) rep = capSess.RemoteEndPoint;
+                                if (rep != null) SendRemoteDeckRawHapticFeature(rep, feat);
+                            });
+                    }
+                    vdev = sess.VirtualSteamInput;
+                    if (sess.HasRawNeptune64)
+                    {
+                        Buffer.BlockCopy(sess.LastRawNeptune64, 0, report64, 0, 64);
+                    }
+                    else
+                    {
+                        sess.VirtualSeq32++;
+                        NeptuneHidSynthesizer.BuildFromTritonState(ref st, sess.VirtualSeq32, report64);
+                    }
+                }
+                vdev.EnsureAttached();
+                vdev.PushReport64(report64);
+                return;
+            }
+            else if (isRemoteDeck && sess.VirtualSteamInput != null)
+            {
+                sess.VirtualSteamInput.EnsureDetached();
+            }
 
             if (!isRemoteDeck && _steamYielded)
             {
@@ -3235,7 +3303,8 @@ namespace SCXInputBridge
                     {
                         DeckPairing.HandlePairReject(data, data.Length);
                     }
-                    else if (magic == Protocol.MagicDeckFrame && data.Length >= 56)
+                    else if ((magic == Protocol.MagicDeckFrame && data.Length == 68) ||
+                             (magic == Protocol.MagicDeckFrameRaw && data.Length == 132))
                     {
                         uint devId;
                         bool notPaired;
@@ -3260,6 +3329,15 @@ namespace SCXInputBridge
                         {
                             if (batt != 255) sess.BatteryPct = batt;
                             sess.ExternalFlagFromRemote = (flags & Protocol.FlagExternalXInputActive) != 0;
+                            if (magic == Protocol.MagicDeckFrameRaw)
+                            {
+                                Buffer.BlockCopy(data, 52, sess.LastRawNeptune64, 0, 64);
+                                sess.HasRawNeptune64 = true;
+                            }
+                            else
+                            {
+                                sess.HasRawNeptune64 = false;
+                            }
                         }
 
                         TritonState st = new TritonState();
@@ -3488,14 +3566,21 @@ namespace SCXInputBridge
                     ControllerSession sess = list[i];
                     sess.UpdateRate(nowMs);
 
-                    // Steam yield applies ONLY to local HID controllers, never remote UDP Steam Decks
-                    if (yieldNow != prevYielded && sess.Transport != DeviceTransport.RemoteUdp)
+                    // Steam yield transitions: local HID releases hardware; remote Deck detaches virtual Steam Input when Steam closes
+                    if (yieldNow != prevYielded)
                     {
-                        if (yieldNow)
+                        if (sess.Transport != DeviceTransport.RemoteUdp)
                         {
-                            sess.Runtime.ReleaseAll();
-                            sess.Desktop.ReleaseAll();
-                            sess.ZeroPad(true);
+                            if (yieldNow)
+                            {
+                                sess.Runtime.ReleaseAll();
+                                sess.Desktop.ReleaseAll();
+                                sess.ZeroPad(true);
+                            }
+                        }
+                        else if (!yieldNow && sess.VirtualSteamInput != null)
+                        {
+                            sess.VirtualSteamInput.EnsureDetached();
                         }
                     }
 
@@ -3525,6 +3610,7 @@ namespace SCXInputBridge
                     {
                         sess.Runtime.ReleaseAll();
                         sess.Desktop.ReleaseAll();
+                        if (sess.VirtualSteamInput != null) sess.VirtualSteamInput.EnsureDetached();
                         sess.ZeroPad(true);
                         lock (sess.StateLock)
                         {

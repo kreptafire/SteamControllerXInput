@@ -12,6 +12,7 @@ Write-Host "[1/2] Building sc_xinput_bridge.exe..."
     "$root\src\sc_xinput_bridge.cs" `
     "$root\src\multi_device.cs" `
     "$root\src\deck_pairing.cs" `
+    "$root\src\virtual_steam_deck_usbip.cs" `
     "$root\src\steam_vdf.cs" `
     "$root\src\profile_model.cs" `
     "$root\src\profile_engine.cs" `

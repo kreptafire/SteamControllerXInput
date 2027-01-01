@@ -1,4 +1,4 @@
-"""Deck Flight Aux — Decky Loader plugin backend entrypoint."""
+"""DeckyNetController — Decky Loader plugin backend entrypoint."""
 
 from __future__ import annotations
 
@@ -17,24 +17,25 @@ if _PY_MODULES not in sys.path:
 
 import decky  # type: ignore
 
-from flight_aux.neptune_hid import NeptuneHidReader
-from flight_aux.settings_store import SettingsStore
-from flight_aux.streamer_detect import StreamerMonitor
-from flight_aux.udp_bridge import UdpBridge, discover_pcs, is_exit_capture_chord
-from flight_aux.uhid_joystick import UhidFlightJoystick
+from decky_net_controller.neptune_hid import NeptuneHidReader
+from decky_net_controller.settings_store import SettingsStore
+from decky_net_controller.streamer_detect import StreamerMonitor
+from decky_net_controller.udp_bridge import UdpBridge, discover_pcs, is_exit_capture_chord
+from decky_net_controller.uhid_joystick import UhidFlightJoystick
 
-logger = logging.getLogger("deck_flight_aux")
+logger = logging.getLogger("decky_net_controller")
 
 
 class Plugin:
     def __init__(self) -> None:
-        settings_dir = getattr(decky, "DECKY_PLUGIN_SETTINGS_DIR", "/home/deck/homebrew/settings/deck-flight-aux")
+        settings_dir = getattr(decky, "DECKY_PLUGIN_SETTINGS_DIR", "/home/deck/homebrew/settings/DeckyNetController")
         self._store = SettingsStore(settings_dir)
         self._hid = NeptuneHidReader(allow_haptics=bool(self._store.settings.get("enable_haptics", True)))
         self._uhid = UhidFlightJoystick()
         self._streamers = StreamerMonitor(interval_sec=1.0)
         self._udp = UdpBridge(
             on_haptic=self._on_remote_haptic,
+            on_raw_haptic=self._on_remote_raw_haptic,
             on_paired=self._on_paired,
             on_unpaired_by_pc=self._on_unpaired_by_pc,
             on_pair_update=self._emit_pair_update,
@@ -59,6 +60,10 @@ class Plugin:
     def _on_remote_haptic(self, side: int, cmd: int, gain_db: int) -> None:
         if self._store.settings.get("enable_haptics", True):
             self._hid.send_haptic(side, cmd, gain_db)
+
+    def _on_remote_raw_haptic(self, raw64: bytes) -> None:
+        if self._store.settings.get("enable_haptics", True):
+            self._hid.send_raw_haptic_feature(raw64)
 
     def _on_paired(self, host: str, port: int, pc_hostname: str, pair_key: bytes) -> None:
         with self._lock:
@@ -93,10 +98,10 @@ class Plugin:
             logger.debug("Failed to emit %s: %s", event_name, exc)
 
     def _emit_pair_update(self, pair_status: Dict[str, Any]) -> None:
-        self._emit_event("flight_aux_pair_update", pair_status)
+        self._emit_event("dnc_pair_update", pair_status)
 
     def _run_loop(self) -> None:
-        logger.info("Deck Flight Aux worker started")
+        logger.info("DeckyNetController worker started")
         try:
             while not self._stop_event.is_set():
                 with self._lock:
@@ -130,7 +135,7 @@ class Plugin:
                         chord = is_exit_capture_chord(st.buttons)
                         if chord and not self._exit_chord_latched:
                             self._exit_chord_latched = True
-                            self._emit_event("flight_aux_exit_capture")
+                            self._emit_event("dnc_exit_capture")
                         elif not chord:
                             self._exit_chord_latched = False
                     else:
@@ -146,18 +151,18 @@ class Plugin:
 
                 self._udp.tick(st, settings, pair_key, streamer_active, self._hid.is_open)
         except Exception:
-            logger.exception("Unhandled error in Deck Flight Aux worker loop")
+            logger.exception("Unhandled error in DeckyNetController worker loop")
         finally:
             self._udp.close()
             self._uhid.unplug()
             self._hid.close()
-            logger.info("Deck Flight Aux worker stopped")
+            logger.info("DeckyNetController worker stopped")
 
     # ---- Decky Lifecycle ----
     async def _main(self) -> None:
         self._loop = asyncio.get_running_loop()
         self._stop_event.clear()
-        self._worker = threading.Thread(target=self._run_loop, name="DeckFlightAuxWorker", daemon=True)
+        self._worker = threading.Thread(target=self._run_loop, name="DeckyNetControllerWorker", daemon=True)
         self._worker.start()
 
     async def _unload(self) -> None:

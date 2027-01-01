@@ -1,8 +1,9 @@
 $ErrorActionPreference = "Stop"
 $pluginRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
-$slug = "decky-flight-aux"
+$slug = "DeckyNetController"
 $outDir = Join-Path $pluginRoot "out"
-$zipPath = Join-Path $outDir "DeckyFlightAux.zip"
+$zipPath = Join-Path $outDir "DeckyNetController.zip"
+$legacyZipPath = Join-Path $outDir "DeckyFlightAux.zip"
 
 Push-Location $pluginRoot
 try {
@@ -28,6 +29,7 @@ try {
     Write-Host "[3/3] Packaging $zipPath (POSIX forward slashes)..."
     New-Item -ItemType Directory -Force -Path $outDir | Out-Null
     if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+    if (Test-Path $legacyZipPath) { Remove-Item -Force $legacyZipPath }
 
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -42,8 +44,8 @@ try {
             @("README.md", "README.md"),
             @("dist\index.js", "dist/index.js")
         )
-        Get-ChildItem (Join-Path $pluginRoot "py_modules\flight_aux\*.py") | ForEach-Object {
-            $files += ,@("py_modules\flight_aux\$($_.Name)", "py_modules/flight_aux/$($_.Name)")
+        Get-ChildItem (Join-Path $pluginRoot "py_modules\decky_net_controller\*.py") | ForEach-Object {
+            $files += ,@("py_modules\decky_net_controller\$($_.Name)", "py_modules/decky_net_controller/$($_.Name)")
         }
         foreach ($f in $files) {
             $src = Join-Path $pluginRoot $f[0]

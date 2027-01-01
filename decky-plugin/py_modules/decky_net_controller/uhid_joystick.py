@@ -40,7 +40,7 @@ from .protocol import (
     clamp_i16,
 )
 
-logger = logging.getLogger("deck_flight_aux.uhid")
+logger = logging.getLogger("decky_net_controller.uhid")
 
 UHID_PATH = "/dev/uhid"
 UHID_DESTROY = 1
@@ -51,8 +51,8 @@ BUS_USB = 0x03
 # Generic non-gamepad open-source VID/PID (pid.codes test range)
 AUX_VID = 0x1209
 AUX_PID = 0xDF01
-AUX_NAME = b"Deck Flight Aux"
-AUX_PHYS = b"deck-flight-aux/input0"
+AUX_NAME = b"DeckyNetController Aux"
+AUX_PHYS = b"decky-net-controller/input0"
 AUX_UNIQ = b"dfa-01"
 
 # HID Report Descriptor:
@@ -201,7 +201,7 @@ class UhidFlightJoystick:
         self._lpad.reset()
         self._rpad.reset()
         self.last_error = ""
-        logger.info("Plugged virtual /dev/uhid joystick 'Deck Flight Aux' (8 axes, 64 buttons)")
+        logger.info("Plugged virtual /dev/uhid joystick 'DeckyNetController Aux' (8 axes, 64 buttons)")
         return True
 
     def unplug(self) -> None:

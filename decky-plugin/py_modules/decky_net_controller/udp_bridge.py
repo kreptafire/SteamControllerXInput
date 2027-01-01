@@ -20,6 +20,8 @@ from .protocol import (
     MAGIC_DECK_DISCOVER,
     MAGIC_DECK_DISCOVER_REPLY,
     MAGIC_DECK_FRAME,
+    MAGIC_DECK_FRAME_RAW,
+    MAGIC_DECK_HAPTIC_RAW,
     MAGIC_DECK_PAIR_ACCEPT,
     MAGIC_DECK_UNPAIRED,
     MAGIC_HAPTIC,
@@ -39,8 +41,11 @@ from .protocol import (
     STRUCT_SCD1,
     STRUCT_SCD2,
     STRUCT_SCD2_BODY,
+    STRUCT_SCD3,
+    STRUCT_SCD3_BODY,
     STRUCT_SCD4,
     STRUCT_SCD4_BODY,
+    STRUCT_SCDH,
     STRUCT_SCDU,
     STRUCT_SCR1,
     STRUCT_SUB,
@@ -50,9 +55,10 @@ from .protocol import (
     unpack_fixed_utf8,
 )
 
-logger = logging.getLogger("deck_flight_aux.udp")
+logger = logging.getLogger("decky_net_controller.udp")
 
 HapticCallback = Callable[[int, int, int], None]
+RawHapticCallback = Callable[[bytes], None]
 PairPairedCallback = Callable[[str, int, str, bytes], None]
 UnpairedCallback = Callable[[str, int], None]
 PairStateCallback = Callable[[Dict[str, Any]], None]
@@ -133,11 +139,13 @@ class UdpBridge:
     def __init__(
         self,
         on_haptic: Optional[HapticCallback] = None,
+        on_raw_haptic: Optional[RawHapticCallback] = None,
         on_paired: Optional[PairPairedCallback] = None,
         on_unpaired_by_pc: Optional[UnpairedCallback] = None,
         on_pair_update: Optional[PairStateCallback] = None,
     ) -> None:
         self._on_haptic = on_haptic
+        self._on_raw_haptic = on_raw_haptic
         self._on_paired = on_paired
         self._on_unpaired_by_pc = on_unpaired_by_pc
         self._on_pair_update = on_pair_update
@@ -337,6 +345,11 @@ class UdpBridge:
                 if self._on_haptic is not None:
                     _, side, cmd, gain_db, _ = STRUCT_HAPTIC.unpack_from(data, 0)
                     self._on_haptic(side, cmd, gain_db)
+            elif magic == MAGIC_DECK_HAPTIC_RAW and len(data) >= STRUCT_SCDH.size:
+                if self._on_raw_haptic is not None:
+                    _, raw64 = STRUCT_SCDH.unpack_from(data, 0)
+                    if len(raw64) == 64 and raw64[0] in (0x8F, 0xEA, 0xEB):
+                        self._on_raw_haptic(raw64)
 
     def _poll_scx_rx(self, now: float, hid_connected: bool) -> None:
         if self._scx_sock is None:
@@ -369,6 +382,11 @@ class UdpBridge:
                 if self._on_haptic is not None:
                     _, side, cmd, gain_db, _ = STRUCT_HAPTIC.unpack_from(data, 0)
                     self._on_haptic(side, cmd, gain_db)
+            elif magic == MAGIC_DECK_HAPTIC_RAW and len(data) >= STRUCT_SCDH.size:
+                if self._on_raw_haptic is not None:
+                    _, raw64 = STRUCT_SCDH.unpack_from(data, 0)
+                    if len(raw64) == 64 and raw64[0] in (0x8F, 0xEA, 0xEB):
+                        self._on_raw_haptic(raw64)
 
     def tick(
         self,
@@ -514,35 +532,72 @@ class UdpBridge:
 
             out_btns = mask_system_buttons(st.buttons, send_steam, send_qam)
             self._frame_seq32 = (self._frame_seq32 + 1) & 0xFFFFFFFF
-            body = STRUCT_SCD2_BODY.pack(
-                MAGIC_DECK_FRAME,
-                flags,
-                st.report_id & 0xFF,
-                st.seq_u32 & 0xFF,
-                st.battery_pct & 0xFF,
-                out_btns & 0xFFFFFFFF,
-                st.trig_l,
-                st.trig_r,
-                st.lsx,
-                st.lsy,
-                st.rsx,
-                st.rsy,
-                st.lpx,
-                st.lpy,
-                st.lpp,
-                st.rpx,
-                st.rpy,
-                st.rpp,
-                (st.seq_u32 * 4000) & 0xFFFFFFFF,
-                st.ax,
-                st.ay,
-                st.az,
-                st.gx,
-                st.gy,
-                st.gz,
-                self._frame_seq32,
-                self.device_id & 0xFFFFFFFF,
-            )
+            if st.raw_report and len(st.raw_report) == 64:
+                raw_copy = bytearray(st.raw_report)
+                if not send_steam:
+                    raw_copy[9] &= ~0x20
+                if not send_qam:
+                    raw_copy[14] &= ~0x04
+                body = STRUCT_SCD3_BODY.pack(
+                    MAGIC_DECK_FRAME_RAW,
+                    flags,
+                    st.report_id & 0xFF,
+                    st.seq_u32 & 0xFF,
+                    st.battery_pct & 0xFF,
+                    out_btns & 0xFFFFFFFF,
+                    st.trig_l,
+                    st.trig_r,
+                    st.lsx,
+                    st.lsy,
+                    st.rsx,
+                    st.rsy,
+                    st.lpx,
+                    st.lpy,
+                    st.lpp,
+                    st.rpx,
+                    st.rpy,
+                    st.rpp,
+                    (st.seq_u32 * 4000) & 0xFFFFFFFF,
+                    st.ax,
+                    st.ay,
+                    st.az,
+                    st.gx,
+                    st.gy,
+                    st.gz,
+                    bytes(raw_copy),
+                    self._frame_seq32,
+                    self.device_id & 0xFFFFFFFF,
+                )
+            else:
+                body = STRUCT_SCD2_BODY.pack(
+                    MAGIC_DECK_FRAME,
+                    flags,
+                    st.report_id & 0xFF,
+                    st.seq_u32 & 0xFF,
+                    st.battery_pct & 0xFF,
+                    out_btns & 0xFFFFFFFF,
+                    st.trig_l,
+                    st.trig_r,
+                    st.lsx,
+                    st.lsy,
+                    st.rsx,
+                    st.rsy,
+                    st.lpx,
+                    st.lpy,
+                    st.lpp,
+                    st.rpx,
+                    st.rpy,
+                    st.rpp,
+                    (st.seq_u32 * 4000) & 0xFFFFFFFF,
+                    st.ax,
+                    st.ay,
+                    st.az,
+                    st.gx,
+                    st.gy,
+                    st.gz,
+                    self._frame_seq32,
+                    self.device_id & 0xFFFFFFFF,
+                )
             tag = compute_mac64(pair_key, body)
             frame = body + tag.to_bytes(8, "little")
             try:

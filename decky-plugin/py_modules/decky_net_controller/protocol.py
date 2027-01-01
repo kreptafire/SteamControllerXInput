@@ -25,7 +25,9 @@ MAGIC_PUSH = 0x52435331    # "SCR1"
 MAGIC_DECK_DISCOVER = 0x53434430        # "SCD0"
 MAGIC_DECK_DISCOVER_REPLY = 0x53434431  # "SCD1"
 MAGIC_DECK_FRAME = 0x53434432           # "SCD2" (68 bytes, HMAC-SHA256 authenticated)
+MAGIC_DECK_FRAME_RAW = 0x53434433       # "SCD3" (132 bytes, state + raw 64B Neptune HID, HMAC-SHA256)
 MAGIC_DECK_BYE = 0x53434434             # "SCD4" (20 bytes, HMAC-SHA256 authenticated)
+MAGIC_DECK_HAPTIC_RAW = 0x53434448      # "SCDH" (68 bytes, PC->Deck raw 64B Valve haptic/rumble)
 
 MAGIC_DECK_PAIR_REQ = 0x53434450        # "SCDP" (312 bytes)
 MAGIC_DECK_PAIR_ACCEPT = 0x53434441     # "SCDA" (344 bytes)
@@ -100,8 +102,11 @@ STRUCT_SCD0 = struct.Struct("<III32s")                                # 44 bytes
 STRUCT_SCD1 = struct.Struct("<IIBBBB32s")                             # 44 bytes
 STRUCT_SCD2_BODY = struct.Struct("<IBBBBIhhhhhhhhHhhHIhhhhhhII")      # 60 bytes (MAC input)
 STRUCT_SCD2 = struct.Struct("<IBBBBIhhhhhhhhHhhHIhhhhhhIIQ")         # 68 bytes
+STRUCT_SCD3_BODY = struct.Struct("<IBBBBIhhhhhhhhHhhHIhhhhhh64sII")   # 124 bytes (MAC input)
+STRUCT_SCD3 = struct.Struct("<IBBBBIhhhhhhhhHhhHIhhhhhh64sIIQ")       # 132 bytes
 STRUCT_SCD4_BODY = struct.Struct("<III")                              # 12 bytes (MAC input)
 STRUCT_SCD4 = struct.Struct("<IIIQ")                                  # 20 bytes
+STRUCT_SCDH = struct.Struct("<I64s")                                  # 68 bytes
 
 STRUCT_SCDP = struct.Struct("<I16sI32s256s")                          # 312 bytes
 STRUCT_SCDA = struct.Struct("<I16sI32s256s32s")                       # 344 bytes
@@ -114,8 +119,11 @@ assert STRUCT_SCD0.size == 44
 assert STRUCT_SCD1.size == 44
 assert STRUCT_SCD2_BODY.size == 60
 assert STRUCT_SCD2.size == 68
+assert STRUCT_SCD3_BODY.size == 124
+assert STRUCT_SCD3.size == 132
 assert STRUCT_SCD4_BODY.size == 12
 assert STRUCT_SCD4.size == 20
+assert STRUCT_SCDH.size == 68
 assert STRUCT_SCDP.size == 312
 assert STRUCT_SCDA.size == 344
 assert STRUCT_SCDC.size == 52
@@ -213,3 +221,4 @@ class DeckState:
     gy: int = 0
     gz: int = 0
     battery_pct: int = 255
+    raw_report: bytes = b""

@@ -53,7 +53,13 @@ def scan_streamers() -> tuple[bool, str]:
             for pat, label in _STREAMER_PATTERNS:
                 if pat in cmd:
                     # Exclude our own plugin or unrelated grep/editor strings
-                    if "deck-flight-aux" in cmd or "deck_flight_aux" in cmd or "streamer_detect" in cmd:
+                    if (
+                        "deckynetcontroller" in cmd
+                        or "decky_net_controller" in cmd
+                        or "deck-flight-aux" in cmd
+                        or "deck_flight_aux" in cmd
+                        or "streamer_detect" in cmd
+                    ):
                         continue
                     return True, label
     return False, ""

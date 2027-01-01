@@ -1,4 +1,4 @@
-"""RFC 3526 Group 14 (2048-bit MODP) DH + HMAC-SHA256 PIN pairing for Deck Flight Aux.
+"""RFC 3526 Group 14 (2048-bit MODP) DH + HMAC-SHA256 PIN pairing for DeckyNetController.
 
 Matches Windows SteamControllerXInput (src/deck_pairing.cs) byte-for-byte.
 """

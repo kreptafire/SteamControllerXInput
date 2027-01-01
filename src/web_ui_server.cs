@@ -1107,6 +1107,7 @@ namespace SCXInputBridge
                 sb.Append(",\"vigemSerial\":").Append(dv.VigemSerial);
                 sb.Append(",\"vigemName\":").Append(MiniJson.Esc(dv.VigemName));
                 sb.Append(",\"vigemSuppressedByExternal\":").Append(dv.VigemSuppressedByExternal ? "true" : "false");
+                sb.Append(",\"nativeSteamInput\":").Append(dv.NativeSteamInputActive ? "true" : "false");
                 sb.Append(",\"externalFlagFromRemote\":").Append(dv.ExternalFlagFromRemote ? "true" : "false");
                 sb.Append(",\"standaloneDesktop\":").Append(dv.StandaloneDesktop ? "true" : "false");
                 sb.Append(",\"desktopActiveNow\":").Append(dv.DesktopActiveNow ? "true" : "false");

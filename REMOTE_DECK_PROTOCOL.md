@@ -1,6 +1,6 @@
-# Remote Steam Deck ↔ Windows `SteamControllerXInput` Wire Protocol (v2 — PIN Pairing)
+# Remote Steam Deck ↔ Windows `SteamControllerXInput` Wire Protocol (v2.1 — PIN Pairing + Native Steam Input)
 
-This specification defines the coordinated UDP protocol between the **Deck Flight Aux** Decky Loader plugin (`decky-plugin/`) on SteamOS and the Windows **`SteamControllerXInput`** daemon (`src/sc_xinput_bridge.cs`, `src/deck_pairing.cs`).
+This specification defines the coordinated UDP protocol between the **DeckyNetController** Decky Loader plugin (`decky-plugin/`) on SteamOS and the Windows **`SteamControllerXInput`** daemon (`src/sc_xinput_bridge.cs`, `src/deck_pairing.cs`, `src/virtual_steam_deck_usbip.cs`).
 
 All multi-byte integers are **little-endian (`<`)**.
 
@@ -10,7 +10,7 @@ All multi-byte integers are **little-endian (`<`)**.
 
 | Port | Bind | Transport | Purpose |
 |------|------|-----------|---------|
-| `41957` | `0.0.0.0` (PC) | UDP | Remote Steam Deck discovery, 2048-bit DH PIN pairing (`SCDP`/`SCDA`/`SCDC`/`SCDR`/`SCDU`), authenticated 250 Hz frames (`SCD2`/`SCD4`), and PC→Deck haptic feedback (`SCX3`). |
+| `41957` | `0.0.0.0` (PC) | UDP | Remote Steam Deck discovery, 2048-bit DH PIN pairing (`SCDP`/`SCDA`/`SCDC`/`SCDR`/`SCDU`), authenticated 250 Hz frames (`SCD2`/`SCD3`/`SCD4`), and PC→Deck haptic feedback (`SCX3`/`SCDH`). |
 | `41955` | `127.0.0.1` (PC) | UDP | Primary local consumer bus (`SCX0`–`SCX4` + `SCR1` 54-byte push). **When a paired remote Deck is streaming to the PC, its `TritonState` is automatically exposed here identically to a local Steam Controller** (plus secondary port `127.0.0.1:41958` when multiple devices are active). |
 | `41956` | `127.0.0.1` (PC) | TCP | Web Configurator HTTP UI (`WebUiServer`). Unchanged. |
 | `41955` | `127.0.0.1` or `0.0.0.0` (Deck) | UDP | Optional local/LAN `SCX0`–`SCX4` + `SCR1` UDP server directly on the Steam Deck. |
@@ -30,7 +30,9 @@ MAGIC_PUSH                 = 0x52435331  // "SCR1" — local bus 54-byte state p
 MAGIC_DECK_DISCOVER        = 0x53434430  // "SCD0" — Deck -> PC discovery/hello
 MAGIC_DECK_DISCOVER_REPLY  = 0x53434431  // "SCD1" — PC -> Deck discovery/pair ack
 MAGIC_DECK_FRAME           = 0x53434432  // "SCD2" — Deck -> PC authenticated state frame (68 B)
+MAGIC_DECK_FRAME_RAW       = 0x53434433  // "SCD3" — Deck -> PC authenticated state + raw 64B Neptune HID frame (132 B)
 MAGIC_DECK_BYE             = 0x53434434  // "SCD4" — Deck -> PC authenticated disconnect (20 B)
+MAGIC_DECK_HAPTIC_RAW      = 0x53434448  // "SCDH" — PC -> Deck raw 64B Valve haptic/rumble feature report (68 B)
 
 MAGIC_DECK_PAIR_REQ        = 0x53434450  // "SCDP" — Deck -> PC pair request (312 B)
 MAGIC_DECK_PAIR_ACCEPT     = 0x53434441  // "SCDA" — PC -> Deck DH challenge + PIN proof (344 B)
@@ -107,6 +109,17 @@ DE2BCBF6955817183995497CEA956AE515D2261898FA0510
 - `56..59`: `uint32` `device_id`.
 - `60..67`: `uint64` `auth_tag64` = `uint64_le(HMAC_SHA256(pair_key, pkt[0:60])[:8])`.
 
+### 4.8b Authenticated `SCD3` — State + Raw 64B Neptune HID Frame (Deck → PC, 132 B `<IBBBBIhhhhhhhhHhhHIhhhhhh64sIIQ`)
+- `0..51`: Identical `SCR1`/`SCD2` parsed header and state fields (`magic = 0x53434433`).
+- `52..115`: **Verbatim 64-byte `/dev/hidraw2` Neptune `0x09` HID input report** (preserving onboard DSP IMU quaternions `bytes 36..43`, hardware sequence `4..7`, stick cap-touch, `L4/L5/R4/R5`, trackpad X/Y/force, triggers), with local-only masking applied before transmission & HMAC:
+  - If `stream_steam_button == false`: `raw[9] &= ~0x20` (`STEAM`).
+  - If `stream_qam_button == false`: `raw[14] &= ~0x04` (`•••` QAM).
+- `116..119`: `uint32` `frame_seq32` (`len - 16`).
+- `120..123`: `uint32` `device_id` (`len - 12`).
+- `124..131`: `uint64` `auth_tag64` = `uint64_le(HMAC_SHA256(pair_key, pkt[0:124])[:8])` (`len - 8`).
+
+Shared auth invariant for `SCD2` (68 B) and `SCD3` (132 B): `frame_seq32` is at `len - 16`, `device_id` is at `len - 12`, `auth_tag64` is at `len - 8`, HMAC covers `pkt[0 : len - 8]`.
+
 ### 4.9 Authenticated `SCD4` — Disconnect (Deck → PC, 20 B `<IIIQ`)
 - `0..3`: `magic` (`0x53434434`)
 - `4..7`: `uint32` `device_id`
@@ -116,9 +129,14 @@ DE2BCBF6955817183995497CEA956AE515D2261898FA0510
 ### 4.10 `SCX3` — Haptic Command (PC → Deck and Local Bus → PC, 8 B `<IBBbB`)
 `magic`, `side` (`0`=L, `1`=R, `2`=Both), `cmd` (`1`=Tick, `2`=Click), `int8 gain_db`, `reserved (0)`.
 
+### 4.11 `SCDH` — Raw Valve Haptic/Rumble Feature Report (PC → Deck, 68 B `<I64s`)
+- `0..3`: `magic` (`0x53434448`)
+- `4..67`: Raw 64-byte Valve HID Feature Report received from Windows `steam.exe`.
+- Strictly whitelisted on **both** sender and receiver to tactile feedback opcodes only: `0x8F` (`ID_TRIGGER_HAPTIC_PULSE`), `0xEA` (`ID_TRIGGER_HAPTIC_CMD`), `0xEB` (`ID_TRIGGER_RUMBLE_CMD`). Configuration opcodes (`0x81`, `0x85`, `0x87`, `0x8E`, etc.) are never forwarded or written to `/dev/hidraw2`.
+
 ---
 
-## 5. Flags, Apollo/Sunshine Suppression, & System Button Filtering
+## 5. Flags, Apollo/Sunshine Suppression, Native Steam Input, & System Button Filtering
 
 ```text
 FLAG_HID_CONNECTED          = 0x01
@@ -129,4 +147,5 @@ FLAG_EXTERNAL_XINPUT_ACTIVE = 0x20  // Apollo/Sunshine/Moonlight active or UDP-o
 ```
 
 - When `0x20` is set (or PC detects an external Xbox 360 pad from Apollo/Sunshine/Steam Remote Play), PC does **NOT** plug a duplicate `Steam Deck (Xinput)` ViGEm controller; it only exposes augmented UDP features on `127.0.0.1:41955` / `127.0.0.1:41958`.
+- When Windows `steam.exe` is running (Yield to Steam enabled) and the remote Steam Deck is in Controller Mode, `SteamControllerXInput` exposes the remote Deck via localhost USB/IP (`usbip-win2` `usbip2_ude.sys`) as a native Valve Steam Deck HID device (`VID 0x28DE / PID 0x1205`) so Steam Input receives dual trackpads, `L4/L5/R4/R5`, capacitive stick touches, dual-stage triggers, gyro/quaternions, and haptics/rumble (`SCDH`). The ViGEm Xbox 360 target is unplugged while native Steam Input owns the device.
 - `BtnSteam (0x00010000)` and `BtnQam (0x00000010)` are masked out on outgoing remote/LAN UDP by default unless the user explicitly enables them in Decky plugin settings.

@@ -545,8 +545,8 @@ function renderDeviceStrip() {
 
   devs.forEach(function(d) {
     var active = (APP.selectedDeviceId === d.deviceId);
-    var dotCol = !d.connected ? '#64748b' : (d.vigemSuppressedByExternal ? '#38bdf8' : (d.desktopActiveNow ? '#8b5cf6' : '#34d399'));
-    var badge = !d.connected ? 'Sleeping' : (d.vigemSuppressedByExternal ? 'UDP Only' : (d.vigemPlugged ? ('ViGEm #' + d.vigemSerial) : 'Connecting'));
+    var dotCol = !d.connected ? '#64748b' : (d.nativeSteamInput ? '#f59e0b' : (d.vigemSuppressedByExternal ? '#38bdf8' : (d.desktopActiveNow ? '#8b5cf6' : '#34d399')));
+    var badge = !d.connected ? 'Sleeping' : (d.nativeSteamInput ? 'Native Steam Input' : (d.vigemSuppressedByExternal ? 'UDP Only' : (d.vigemPlugged ? ('ViGEm #' + d.vigemSerial) : 'Connecting')));
     var batt = (d.batteryPct >= 1 && d.batteryPct <= 100) ? (' • ' + d.batteryPct + '%') : '';
     html += '<button class="pill ' + (active ? 'active' : '') + '" style="display:inline-flex;align-items:center;gap:6px;padding:4px 11px;font-size:12px" onclick="selectControllerTarget(\'' + esc(d.deviceId) + '\',\'' + esc(d.kind) + '\')">' +
       '<span style="width:7px;height:7px;border-radius:50%;background:' + dotCol + ';display:inline-block"></span>' +
@@ -715,7 +715,8 @@ async function refreshState() {
     else if (connCount === 0) { txt.textContent = 'Controllers Sleeping • XInput Off'; }
     else {
       var first = devs.find(function(d) { return d.connected; });
-      if (first && first.vigemSuppressedByExternal) { dot.classList.add('desk'); txt.textContent = first.displayName + ' • UDP Only'; }
+      if (first && first.nativeSteamInput) { dot.classList.add('yield'); txt.textContent = first.displayName + ' • Native Steam Input'; }
+      else if (first && first.vigemSuppressedByExternal) { dot.classList.add('desk'); txt.textContent = first.displayName + ' • UDP Only'; }
       else if (first && first.desktopActiveNow) { dot.classList.add('desk'); txt.textContent = first.displayName + ' • Desktop'; }
       else { dot.classList.add('on'); txt.textContent = (first ? first.displayName : s.hidPidLabel) + (first && first.batteryPct <= 100 ? ' • ' + first.batteryPct + '%' : ''); }
     }

@@ -211,12 +211,12 @@ const PinPairingModal: FC<{ host: string; port: number; initial: PairingInfo; cl
         }, 1100);
       }
     };
-    addEventListener("flight_aux_pair_update", onPairUpdate);
+    addEventListener("dnc_pair_update", onPairUpdate);
     const id = window.setInterval(poll, 500);
     return () => {
       alive = false;
       window.clearInterval(id);
-      removeEventListener("flight_aux_pair_update", onPairUpdate);
+      removeEventListener("dnc_pair_update", onPairUpdate);
     };
   }, [closeModal]);
 
@@ -341,11 +341,11 @@ const CaptureOverlayModal: FC<{ closeModal?: () => void }> = ({ closeModal }) =>
     const onExit = () => {
       if (closeModal) closeModal();
     };
-    addEventListener("flight_aux_exit_capture", onExit);
+    addEventListener("dnc_exit_capture", onExit);
     return () => {
       alive = false;
       window.clearInterval(id);
-      removeEventListener("flight_aux_exit_capture", onExit);
+      removeEventListener("dnc_exit_capture", onExit);
       setCaptureOverlayOpen(false);
     };
   }, [closeModal]);
@@ -445,13 +445,13 @@ const Content: FC = () => {
         setHostMsg("PC unpaired this Deck — tap Pair & Connect to enter a new PIN.");
       }
     };
-    addEventListener("flight_aux_pair_update", onPairUpdate);
-    return () => removeEventListener("flight_aux_pair_update", onPairUpdate);
+    addEventListener("dnc_pair_update", onPairUpdate);
+    return () => removeEventListener("dnc_pair_update", onPairUpdate);
   }, []);
 
   if (!status) {
     return (
-      <PanelSection title="Deck Flight Aux">
+      <PanelSection title="DeckyNetController">
         <PanelSectionRow>
           <div>Connecting to backend...</div>
         </PanelSectionRow>
@@ -556,7 +556,7 @@ const Content: FC = () => {
               {status.hid_open ? `${status.hid_hz} Hz (${status.hid_path})` : "Waiting..."}
             </div>
             <div>
-              <b>Local Flight Aux:</b>{" "}
+              <b>Local Aux HID:</b>{" "}
               {status.uhid_plugged ? "Plugged (8 axes, 64 btns)" : "Unplugged (Hidden from UI)"}
             </div>
             <div>
@@ -931,8 +931,8 @@ const Content: FC = () => {
 };
 
 export default definePlugin(() => ({
-  name: "Deck Flight Aux",
-  titleView: <div className={staticClasses.Title}>Deck Flight Aux</div>,
+  name: "DeckyNetController",
+  titleView: <div className={staticClasses.Title}>DeckyNetController</div>,
   content: <Content />,
   icon: <FaGamepad />,
   onDismount() {},

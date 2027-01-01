@@ -9,7 +9,7 @@ import os
 import time
 from typing import Any, Dict, List, Optional
 
-logger = logging.getLogger("deck_flight_aux.settings")
+logger = logging.getLogger("decky_net_controller.settings")
 
 DEFAULT_PROFILE: Dict[str, Any] = {
     "left_pad_mode": "HoldRelative",    # Off | HoldRelative | HoldAbsolute | SpringCenter | ClickGrid3x3 | TouchGrid3x3
@@ -122,6 +122,22 @@ class SettingsStore:
         self.load()
 
     def load(self) -> None:
+        if not os.path.exists(self._path):
+            for legacy in (
+                "/home/deck/homebrew/settings/deck-flight-aux/config.json",
+                "/home/deck/homebrew/settings/Deck Flight Aux/config.json",
+            ):
+                if legacy != self._path and os.path.exists(legacy):
+                    try:
+                        os.makedirs(self._dir, exist_ok=True)
+                        with open(legacy, "r", encoding="utf-8") as src_fh:
+                            legacy_txt = src_fh.read()
+                        with open(self._path, "w", encoding="utf-8") as dst_fh:
+                            dst_fh.write(legacy_txt)
+                        logger.info("Migrated legacy settings from %s to %s", legacy, self._path)
+                        break
+                    except OSError as exc:
+                        logger.warning("Failed to migrate legacy settings from %s: %s", legacy, exc)
         try:
             with open(self._path, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
