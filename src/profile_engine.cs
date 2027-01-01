@@ -93,8 +93,20 @@ namespace SCXInputBridge
 
         private void SetAuxButton(int btn1Based)
         {
-            if (btn1Based < 1 || btn1Based > 64) return;
+            if (btn1Based < 1 || btn1Based > 16) return;
             _auxButtons |= (1UL << (btn1Based - 1));
+        }
+
+        private static bool HasNonEmptyBinding(ButtonBinding b)
+        {
+            if (b == null || b.Activators == null) return false;
+            for (int i = 0; i < b.Activators.Count; i++)
+            {
+                ActivatorEntry ae = b.Activators[i];
+                if (ae != null && ae.Target != null && ae.Target.Kind != OutputKind.None)
+                    return true;
+            }
+            return false;
         }
 
         public void SelectActionSetByIndex(ControllerProfile profile, int idx)
@@ -372,6 +384,16 @@ namespace SCXInputBridge
             EvalSlot(profile, set, ControlSlot.R5, (effBtns & Protocol.BtnR5) != 0, nowMs, Protocol.HapticSideRight, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
             EvalSlot(profile, set, ControlSlot.LeftGripTouch, (effBtns & Protocol.BtnLeftGripTouch) != 0, nowMs, Protocol.HapticSideLeft, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
             EvalSlot(profile, set, ControlSlot.RightGripTouch, (effBtns & Protocol.BtnRightGripTouch) != 0, nowMs, Protocol.HapticSideRight, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
+
+            // Auto-Aux: any extra physical button NOT bound in the active profile automatically fires its canonical Aux button
+            if (!HasNonEmptyBinding(set.GetButton(ControlSlot.L4)) && (effBtns & Protocol.BtnL4) != 0) SetAuxButton(1);
+            if (!HasNonEmptyBinding(set.GetButton(ControlSlot.R4)) && (effBtns & Protocol.BtnR4) != 0) SetAuxButton(2);
+            if (!HasNonEmptyBinding(set.GetButton(ControlSlot.L5)) && (effBtns & Protocol.BtnL5) != 0) SetAuxButton(3);
+            if (!HasNonEmptyBinding(set.GetButton(ControlSlot.R5)) && (effBtns & Protocol.BtnR5) != 0) SetAuxButton(4);
+            if (!HasNonEmptyBinding(set.GetButton(ControlSlot.LeftGripTouch)) && (effBtns & Protocol.BtnLeftGripTouch) != 0) SetAuxButton(11);
+            if (!HasNonEmptyBinding(set.GetButton(ControlSlot.RightGripTouch)) && (effBtns & Protocol.BtnRightGripTouch) != 0) SetAuxButton(12);
+            if (!HasNonEmptyBinding(set.GetButton(ControlSlot.Steam)) && (effBtns & Protocol.BtnSteam) != 0) SetAuxButton(13);
+            if (!HasNonEmptyBinding(set.GetButton(ControlSlot.Qam)) && (effBtns & Protocol.BtnQam) != 0) SetAuxButton(14);
 
             // Stick clicks handled here only if stick doesn't override ClickAction separately
             if (set.LeftStick.ClickAction.Primary.Target.Kind == OutputKind.None)
@@ -738,6 +760,8 @@ namespace SCXInputBridge
             if (!suppressSoft)
                 EvalBinding(profile, tag + "_S", tc.SoftPull, softActive, nowMs, side, onHaptic, ref outBtns, ref outLt, ref outRt);
             EvalBinding(profile, tag + "_F", tc.FullPull, fullClick, nowMs, side, onHaptic, ref outBtns, ref outLt, ref outRt);
+            if (!HasNonEmptyBinding(tc.FullPull) && fullClick)
+                SetAuxButton(tag == "RT" ? 16 : 15);
 
             if (tc.AnalogMode == TriggerAnalogMode.AuxAxis || tc.AnalogMode == TriggerAnalogMode.UdpPlugin)
             {
@@ -824,6 +848,8 @@ namespace SCXInputBridge
         {
             EvalBinding(profile, tag + "_click", cfg.ClickAction, clickDown, nowMs, side, onHaptic, ref outBtns, ref outLt, ref outRt);
             EvalBinding(profile, tag + "_touch", cfg.TouchAction, touchDown, nowMs, side, onHaptic, ref outBtns, ref outLt, ref outRt);
+            if (!HasNonEmptyBinding(cfg.TouchAction) && touchDown)
+                SetAuxButton(tag == "RS" ? 10 : 9);
 
             if (cfg.Mode == StickMode.Disabled) return;
 
@@ -938,8 +964,34 @@ namespace SCXInputBridge
 
             if (cfg.Mode == PadMode.Disabled)
             {
+                bool isRight = (tag == "RP");
+                if (!HasNonEmptyBinding(cfg.ClickAction) && click) SetAuxButton(isRight ? 6 : 5);
+                if (!HasNonEmptyBinding(cfg.TouchAction) && touch) SetAuxButton(isRight ? 8 : 7);
+
+                AuxAxisId axX = isRight ? AuxAxisId.Z : AuxAxisId.X;
+                AuxAxisId axY = isRight ? AuxAxisId.Rx : AuxAxisId.Y;
+                AuxAxisId axF = isRight ? AuxAxisId.Dial : AuxAxisId.Slider;
+
+                double nx0 = rawX / 32767.0;
+                double ny0 = rawY / 32767.0;
+                double mag0 = Math.Min(1.0, Math.Sqrt(nx0 * nx0 + ny0 * ny0));
+                if (touch && mag0 > 0.10)
+                {
+                    double scaled0 = Math.Min(1.0, (mag0 - 0.10) / 0.90);
+                    SetAuxAxis(axX, (int)Math.Round((nx0 / mag0) * scaled0 * 32767.0));
+                    SetAuxAxis(axY, (int)Math.Round((ny0 / mag0) * scaled0 * 32767.0));
+                }
+                else
+                {
+                    SetAuxAxis(axX, 0);
+                    SetAuxAxis(axY, 0);
+                }
+                SetAuxAxis(axF, touch ? Math.Min(32767, (int)rawPressure) : 0);
+
                 ps.PrevTouch = touch;
                 ps.PrevClick = click;
+                ps.PrevX = rawX;
+                ps.PrevY = rawY;
                 ps.Ball.Reset();
                 return;
             }
@@ -960,7 +1012,7 @@ namespace SCXInputBridge
             {
                 if (cfg.AuxForceAxis != AuxAxisId.None)
                 {
-                    int forceVal = touch ? Math.Min(32767, ((int)rawPressure * 2) - 32768) : -32768;
+                    int forceVal = touch ? Math.Min(32767, (int)rawPressure) : 0;
                     SetAuxAxis(cfg.AuxForceAxis, forceVal);
                 }
 
@@ -1169,30 +1221,38 @@ namespace SCXInputBridge
             ref double outRx,
             ref double outRy)
         {
-            if (gc.Mode == GyroMode.Off) return;
-            bool isAuxGyro = (gc.Mode == GyroMode.AuxJoystick || gc.Mode == GyroMode.UdpPlugin);
+            if (gc.Mode == GyroMode.Muted) return;
+            bool autoAuxGyro = (gc.Mode == GyroMode.Off);
+            bool isAuxGyro = autoAuxGyro || (gc.Mode == GyroMode.AuxJoystick || gc.Mode == GyroMode.UdpPlugin);
             if (_auxOnlyNow && !isAuxGyro) return;
 
-            bool btnDown = IsGyroButtonActive(gc.Activation, ref st, ltNorm, rtNorm, ltClick, rtClick);
             bool active;
-            if (gc.Activation == GyroActivation.AlwaysOn)
+            if (autoAuxGyro)
             {
                 active = true;
             }
-            else if (gc.ActivationStyle == GyroActivationStyle.Toggle)
-            {
-                if (btnDown && !_prevGyroBtn) _gyroToggleOn = !_gyroToggleOn;
-                active = _gyroToggleOn;
-            }
-            else if (gc.ActivationStyle == GyroActivationStyle.HoldToSuppress)
-            {
-                active = !btnDown;
-            }
             else
             {
-                active = btnDown;
+                bool btnDown = IsGyroButtonActive(gc.Activation, ref st, ltNorm, rtNorm, ltClick, rtClick);
+                if (gc.Activation == GyroActivation.AlwaysOn)
+                {
+                    active = true;
+                }
+                else if (gc.ActivationStyle == GyroActivationStyle.Toggle)
+                {
+                    if (btnDown && !_prevGyroBtn) _gyroToggleOn = !_gyroToggleOn;
+                    active = _gyroToggleOn;
+                }
+                else if (gc.ActivationStyle == GyroActivationStyle.HoldToSuppress)
+                {
+                    active = !btnDown;
+                }
+                else
+                {
+                    active = btnDown;
+                }
+                _prevGyroBtn = btnDown;
             }
-            _prevGyroBtn = btnDown;
             if (!active) return;
 
             // Triton IMU: ~16.4 LSB per deg/s (BMI270 +/-2000 dps)
@@ -1202,21 +1262,23 @@ namespace SCXInputBridge
             double yaw = (gc.SteerAxis == GyroSteerAxis.Roll) ? -gyDps : (gc.SteerAxis == GyroSteerAxis.PlayerSpace ? (-gzDps - 0.35 * gyDps) : -gzDps);
             double pitch = -gxDps;
 
+            double dz = autoAuxGyro ? Math.Max(2.0, gc.DeadzoneDps) : gc.DeadzoneDps;
             double magDps = Math.Sqrt(yaw * yaw + pitch * pitch);
-            if (magDps < gc.DeadzoneDps) return;
+            if (magDps < dz) return;
 
             if (gc.InvertX) yaw = -yaw;
             if (gc.InvertY) pitch = -pitch;
 
-            double damp = 1.0 - (gc.TriggerDampening * rtNorm);
-            double sens = gc.Sensitivity * damp;
+            double damp = autoAuxGyro ? 1.0 : (1.0 - (gc.TriggerDampening * rtNorm));
+            double sens = autoAuxGyro ? 1.0 : (gc.Sensitivity * damp);
+            double vScale = autoAuxGyro ? 1.0 : gc.VerticalScale;
 
             if (isAuxGyro)
             {
-                int axX = (int)Math.Round(Math.Max(-1.0, Math.Min(1.0, (yaw / 180.0) * sens)) * 32767.0);
-                int axY = (int)Math.Round(Math.Max(-1.0, Math.Min(1.0, (-pitch / 180.0) * sens * gc.VerticalScale)) * 32767.0);
-                SetAuxAxis(gc.AuxAxisX, axX);
-                SetAuxAxis(gc.AuxAxisY, axY);
+                int axX = (int)Math.Round(Math.Max(-1.0, Math.Min(1.0, (yaw / 90.0) * sens)) * 32767.0);
+                int axY = (int)Math.Round(Math.Max(-1.0, Math.Min(1.0, (-pitch / 90.0) * sens * vScale)) * 32767.0);
+                SetAuxAxis(autoAuxGyro ? AuxAxisId.Rz : gc.AuxAxisX, axX);
+                SetAuxAxis(autoAuxGyro ? AuxAxisId.Ry : gc.AuxAxisY, axY);
             }
             else if (gc.Mode == GyroMode.AsMouse)
             {

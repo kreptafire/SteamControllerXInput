@@ -14,6 +14,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
+using Microsoft.Win32;
 
 namespace SCXInputBridge
 {
@@ -36,7 +37,7 @@ namespace SCXInputBridge
         private const ushort AuxPidDeck = 0xDF01;
         private const ushort AuxPidSteamController = 0xDF02;
 
-        private const int ReportLength = 24; // 8 * uint16 (16 B) + 64 buttons (8 B)
+        private const int ReportLength = 18; // 8 * uint16 (16 B) + 16 buttons (2 B)
         private const int KeepaliveIntervalMs = 50;
 
         private static int _nextInstanceSlot = 0;
@@ -67,11 +68,11 @@ namespace SCXInputBridge
             0x81, 0x02,                         //   Input (Data,Var,Abs)
             0x05, 0x09,                         //   Usage Page (Button)
             0x19, 0x01,                         //   Usage Minimum (0x01)
-            0x29, 0x40,                         //   Usage Maximum (0x40 = 64)
+            0x29, 0x10,                         //   Usage Maximum (0x10 = 16)
             0x15, 0x00,                         //   Logical Minimum (0)
             0x25, 0x01,                         //   Logical Maximum (1)
             0x75, 0x01,                         //   Report Size (1)
-            0x95, 0x40,                         //   Report Count (64)
+            0x95, 0x10,                         //   Report Count (16)
             0x81, 0x02,                         //   Input (Data,Var,Abs)
             0xC0                                // End Collection
         };
@@ -162,11 +163,38 @@ namespace SCXInputBridge
             return "";
         }
 
+        public static void EnsureOemLabels()
+        {
+            WriteOemName(@"System\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM\VID_1209&PID_DF02", "Steam Controller (Aux)");
+            WriteOemName(@"System\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM\VID_1209&PID_DF01", "Steam Deck (Aux)");
+        }
+
+        private static void WriteOemName(string subKey, string label)
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.CreateSubKey(subKey))
+                {
+                    if (k != null) k.SetValue("OEMName", label, RegistryValueKind.String);
+                }
+            }
+            catch { }
+            try
+            {
+                using (RegistryKey k = Registry.LocalMachine.CreateSubKey(subKey))
+                {
+                    if (k != null) k.SetValue("OEMName", label, RegistryValueKind.String);
+                }
+            }
+            catch { }
+        }
+
         public VirtualAuxHidUsbipDevice(bool isSteamDeck, string serialAscii)
         {
+            EnsureOemLabels();
             _isSteamDeck = isSteamDeck;
             _productId = isSteamDeck ? AuxPidDeck : AuxPidSteamController;
-            _productName = isSteamDeck ? "Steam Deck Aux" : "Steam Controller Aux";
+            _productName = isSteamDeck ? "Steam Deck (Aux)" : "Steam Controller (Aux)";
             string safeSerial = SanitizeSerial(serialAscii, isSteamDeck ? "DECKAUX1" : "SCAUX001");
             _serialAscii = safeSerial;
 
@@ -175,9 +203,10 @@ namespace SCXInputBridge
             _devNum = (uint)((slot & 0x3F) + 2);
             _busId = "2-" + _devNum;
 
+            // USB 1.10 (Full Speed) avoids USB 2.0 DEVICE_QUALIFIER / BOS probes that STALL
             _deviceDescriptor = new byte[]
             {
-                0x12, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x40,
+                0x12, 0x01, 0x10, 0x01, 0x00, 0x00, 0x00, 0x40,
                 (byte)(AuxVendorId & 0xFF), (byte)((AuxVendorId >> 8) & 0xFF),
                 (byte)(_productId & 0xFF), (byte)((_productId >> 8) & 0xFF),
                 0x00, 0x01, 0x01, 0x02, 0x03, 0x01
@@ -218,6 +247,7 @@ namespace SCXInputBridge
         public void EnsureAttached()
         {
             if (_disposed || !IsUsbipAvailable) return;
+            EnsureOemLabels();
             bool wake = false;
             lock (_lifecycleLock)
             {
@@ -265,10 +295,8 @@ namespace SCXInputBridge
                 next[i * 2] = (byte)(u & 0xFF);
                 next[i * 2 + 1] = (byte)((u >> 8) & 0xFF);
             }
-            for (int i = 0; i < 8; i++)
-            {
-                next[16 + i] = (byte)((buttons64 >> (i * 8)) & 0xFFUL);
-            }
+            next[16] = (byte)(buttons64 & 0xFFUL);
+            next[17] = (byte)((buttons64 >> 8) & 0xFFUL);
 
             PendingUrb urb = null;
             NetworkStream stream = null;
@@ -419,6 +447,13 @@ namespace SCXInputBridge
                 _hasFreshInput = false;
             }
 
+            // Orderly USB unplug: ask usbip2_ude to detach FIRST while the TCP socket is still alive
+            // so Windows does not log a sudden transport error toast before removing the PDO.
+            if (portToDetach > 0 && IsUsbipAvailable)
+            {
+                int dummy;
+                RunUsbipCommand("detach -p " + portToDetach, 3000, out dummy);
+            }
             if (cli != null)
             {
                 try { cli.Close(); } catch { }
@@ -426,11 +461,6 @@ namespace SCXInputBridge
             if (lis != null)
             {
                 try { lis.Stop(); } catch { }
-            }
-            if (portToDetach > 0 && IsUsbipAvailable)
-            {
-                int dummy;
-                RunUsbipCommand("detach -p " + portToDetach, 3000, out dummy);
             }
             Thread st = _serveThread;
             _serveThread = null;

@@ -902,7 +902,7 @@ function renderSummary() {
 
   q += '<div class="os-row"><div class="os-glyph">' + glyphImg('Gyro') + '</div>' +
        '<div class="os-row-label">Gyro Behavior</div>' +
-       enumSelect(['Off','AsMouse','AsJoystickRight','AsJoystickLeft','AuxJoystick'], s.gyro.mode, function(v) { return 'setGyroMode(\'' + v + '\')'; }) +
+       enumSelect(['Off','AsMouse','AsJoystickRight','AsJoystickLeft','AuxJoystick','Muted'], s.gyro.mode, function(v) { return 'setGyroMode(\'' + v + '\')'; }) +
        '<button class="btn btn-sm btn-icon" onclick="APP.editCat=\'Gyro\';showView(\'edit\')">&#9881;</button></div>';
 
   document.getElementById('sumQuickSettings').innerHTML = q;
@@ -911,9 +911,9 @@ function renderSummary() {
 function prettyMode(v) {
   return {
     AsMouse:'As Mouse', AsJoystick:'As Joystick', DPad:'Directional Pad', ScrollWheel:'Scroll Wheel',
-    ButtonPad:'Button Pad', Disabled:'None', UdpPlugin:'Aux (Auto)', AuxJoystick:'Aux Joystick Axis',
+    ButtonPad:'Button Pad', Disabled:'Auto (Aux if unbound)', UdpPlugin:'Aux (Auto)', AuxJoystick:'Aux Joystick Axis',
     AuxAxis:'Aux Axis', JoystickMove:'Joystick',
-    Off:'Off', AsJoystickRight:'As Joystick (Right)', AsJoystickLeft:'As Joystick (Left)',
+    Off:'Auto (Aux Gyro)', Muted:'Muted (Silent on Aux)', AsJoystickRight:'As Joystick (Right)', AsJoystickLeft:'As Joystick (Left)',
     LeftTrigger:'Analog Left Trigger', RightTrigger:'Analog Right Trigger'
   }[v] || v;
 }
@@ -1112,7 +1112,7 @@ function renderGyroCat(s) {
   var gc = s.gyro;
   var acts = ['AlwaysOn','LeftTriggerSoft','LeftTriggerFull','RightTriggerSoft','RightTriggerFull','RightPadTouch','LeftPadTouch','RightStickTouch','LeftStickTouch','L4','L5','R4','R5','L1','R1','LeftGripTouch','RightGripTouch'];
   return '<div class="detail-head"><h2 class="detail-title">Gyroscope</h2></div><div class="os-list">' +
-    '<div class="os-row"><div class="os-glyph">' + glyphImg('Gyro') + '</div><div class="os-row-label">Gyro Behavior</div>' + enumSelect(['Off','AsMouse','AsJoystickRight','AsJoystickLeft','AuxJoystick'], gc.mode, function(v) { return 'setGyroMode(\'' + v + '\')'; }) + '</div>' +
+    '<div class="os-row"><div class="os-glyph">' + glyphImg('Gyro') + '</div><div class="os-row-label">Gyro Behavior</div>' + enumSelect(['Off','AsMouse','AsJoystickRight','AsJoystickLeft','AuxJoystick','Muted'], gc.mode, function(v) { return 'setGyroMode(\'' + v + '\')'; }) + '</div>' +
     ((gc.mode === 'AuxJoystick' || gc.mode === 'UdpPlugin') ? (
       '<div class="os-row"><div class="os-row-label">Gyro Horizontal Axis</div>' + auxAxisSelect(gc.auxAxisX || 'Rz', 'curSet().gyro.auxAxisX=this.value;markDirty();saveActiveProfile(true)', false) + '</div>' +
       '<div class="os-row"><div class="os-row-label">Gyro Vertical Axis</div>' + auxAxisSelect(gc.auxAxisY || 'Ry', 'curSet().gyro.auxAxisY=this.value;markDirty();saveActiveProfile(true)', false) + '</div>'
@@ -1382,15 +1382,11 @@ function setPickerTab(tab) {
     var defBtn = defaultAuxBtnForTitle(pt ? pt.textContent : '');
     var groups = [
       { title:'Back Grips & System', btns:[1,2,3,4,13,14] },
-      { title:'Pads, Cap-Touches & Triggers', btns:[5,6,7,8,9,10,11,12,15,16] },
-      { title:'Left Pad Grid (3x3)', btns:[17,18,19,20,21,22,23,24,25] },
-      { title:'Right Pad Grid (3x3)', btns:[26,27,28,29,30,31,32,33,34] },
-      { title:'Pad Directions', btns:[35,36,37,38,39,40,41,42] },
-      { title:'Custom Aux Slots', btns:[57,58,59,60,61,62,63,64] }
+      { title:'Pads, Cap-Touches & Triggers', btns:[5,6,7,8,9,10,11,12,15,16] }
     ];
     var ah = '<div style="margin-bottom:14px;padding:12px 14px;border:1px solid rgba(56,189,248,0.35);border-radius:10px;background:rgba(56,189,248,0.08);display:flex;align-items:center;justify-content:space-between;gap:12px">' +
-      '<div><div style="font-weight:600;color:var(--udp)">Direct Aux Flight Controller Channel</div>' +
-      '<div style="font-size:11.5px;color:var(--muted);margin-top:2px">Outputs directly to the built-in 8-axis / 64-button USB/IP HID Joystick (no vJoy). Controls bound to Keyboard/Mouse/Gamepad stay silent on Aux.</div></div>' +
+      '<div><div style="font-weight:600;color:var(--udp)">Direct Aux Flight Controller Channel (16 Buttons + 8 Axes)</div>' +
+      '<div style="font-size:11.5px;color:var(--muted);margin-top:2px">Unbound extra controls automatically drive the Aux HID Joystick (no separate Aux profile needed). Controls bound to Keyboard/Mouse/Gamepad stay silent on Aux.</div></div>' +
       '<button class="btn btn-primary" style="background:var(--udp);color:#06131a;white-space:nowrap" onclick="applyPickedTarget({kind:\'AuxButton\',auxButton:' + defBtn + '})">Bind as ' + esc(auxBtnLabel(defBtn)) + '</button></div>';
     groups.forEach(function(gr) {
       ah += '<div style="font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:10px 0 6px">' + esc(gr.title) + '</div>' +

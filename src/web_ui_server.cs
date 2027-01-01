@@ -478,7 +478,7 @@ namespace SCXInputBridge
                     ae.Target.Mouse = MiniJson.ParseEnum(td, "mouse", MouseAction.None);
                     ae.Target.ActionSetName = MiniJson.Str(td, "actionSetName", "");
                     ae.Target.ActionSetHold = MiniJson.Bool(td, "actionSetHold", false);
-                    ae.Target.AuxButton = Math.Max(0, Math.Min(64, MiniJson.Int(td, "auxButton", 0)));
+                    ae.Target.AuxButton = Math.Max(0, Math.Min(16, MiniJson.Int(td, "auxButton", 0)));
                 }
                 b.Activators.Add(ae);
             }

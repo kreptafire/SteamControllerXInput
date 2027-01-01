@@ -1066,6 +1066,7 @@ namespace SCXInputBridge
         {
             WriteOemName(@"System\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM\VID_045E&PID_028E", FriendlyControllerName);
             WriteOemName(@"System\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM\VID_045E&PID_02A1", FriendlyDeckName);
+            VirtualAuxHidUsbipDevice.EnsureOemLabels();
         }
 
         private static string FindBusPath()
@@ -1430,9 +1431,9 @@ namespace SCXInputBridge
                         else if (key.Equals("ShowModeToasts", StringComparison.OrdinalIgnoreCase))
                             ShowModeToasts = ParseBool(val);
                         else if (key.Equals("ActiveProfileId", StringComparison.OrdinalIgnoreCase))
-                            ActiveProfileId = val;
+                            ActiveProfileId = string.Equals(val, "builtin_udp_gremlin", StringComparison.OrdinalIgnoreCase) ? "builtin_default" : val;
                         else if (key.Equals("DeckActiveProfileId", StringComparison.OrdinalIgnoreCase))
-                            DeckActiveProfileId = string.IsNullOrEmpty(val) ? "builtin_deck_desktop" : val;
+                            DeckActiveProfileId = (string.IsNullOrEmpty(val) || string.Equals(val, "builtin_deck_udp_gremlin", StringComparison.OrdinalIgnoreCase)) ? "builtin_deck_default" : val;
                         else if (key.Equals("AutoSwitchProfiles", StringComparison.OrdinalIgnoreCase))
                             AutoSwitchProfiles = ParseBool(val);
                         else if (key.Equals("RemoteDeckEnabled", StringComparison.OrdinalIgnoreCase))
@@ -4910,6 +4911,7 @@ namespace SCXInputBridge
         private int _tickCount = 0;
         private string _lastIconKey = "";
         private string _lastControllersSig = "";
+        private string _lastProfilesSig = "";
         private string _lastPinMenuText = "";
         private Icon _currentIcon = null;
 
@@ -5214,6 +5216,7 @@ namespace SCXInputBridge
         {
             StatsSnapshot s = _engine.GetStats();
             ControllerSessionSnapshot[] devs = _engine.GetDeviceSnapshots();
+            bool menuOpen = (_tray.ContextMenuStrip != null && _tray.ContextMenuStrip.Visible);
             int connCount = 0;
             StringBuilder devSig = new StringBuilder();
             for (int i = 0; i < devs.Length; i++)
@@ -5226,7 +5229,7 @@ namespace SCXInputBridge
             }
             _subControllers.Text = string.Format("Controllers ({0} Connected)", connCount);
             string curDevSig = devSig.ToString();
-            if (curDevSig != _lastControllersSig)
+            if (!menuOpen && curDevSig != _lastControllersSig)
             {
                 _lastControllersSig = curDevSig;
                 _subControllers.DropDownItems.Clear();
@@ -5302,22 +5305,42 @@ namespace SCXInputBridge
             }
 
             _miAutoSwitch.Checked = _engine.Settings.AutoSwitchProfiles;
-            _subProfiles.DropDownItems.Clear();
-            ControllerProfile[] profs = _engine.Profiles.ListAll();
-            for (int i = 0; i < profs.Length; i++)
+            if (!menuOpen)
             {
-                ControllerProfile p = profs[i];
-                string tTag = p.ControllerType == ControllerTypes.TypeSteamDeck ? " [Deck]" : "";
-                ToolStripMenuItem pi = new ToolStripMenuItem(p.ToString() + tTag);
-                pi.Checked = string.Equals(p.Id, _engine.Settings.ActiveProfileId, StringComparison.OrdinalIgnoreCase);
-                string capId = p.Id;
-                string capType = p.ControllerType;
-                pi.Click += (snd, ev) =>
+                string primaryType = ControllerTypes.TypeSteamController;
+                for (int i = 0; i < devs.Length; i++)
                 {
-                    _engine.SelectDeviceProfile(null, capType, capId);
-                    UpdateTray();
-                };
-                _subProfiles.DropDownItems.Add(pi);
+                    if (devs[i].Connected) { primaryType = devs[i].ControllerType; break; }
+                }
+                ControllerProfile[] profs = _engine.Profiles.ListForType(primaryType);
+                string curProfId = primaryType == ControllerTypes.TypeSteamDeck
+                    ? _engine.Settings.DeckActiveProfileId
+                    : _engine.Settings.ActiveProfileId;
+                StringBuilder pSig = new StringBuilder();
+                pSig.Append(primaryType).Append('|').Append(curProfId ?? "").Append('|');
+                for (int i = 0; i < profs.Length; i++)
+                    pSig.Append(profs[i].Id).Append('=').Append(profs[i].Name).Append(';');
+                string curPSig = pSig.ToString();
+                if (curPSig != _lastProfilesSig)
+                {
+                    _lastProfilesSig = curPSig;
+                    _subProfiles.DropDownItems.Clear();
+                    for (int i = 0; i < profs.Length; i++)
+                    {
+                        ControllerProfile p = profs[i];
+                        ToolStripMenuItem pi = new ToolStripMenuItem(p.ToString());
+                        pi.Checked = string.Equals(p.Id, curProfId, StringComparison.OrdinalIgnoreCase);
+                        string capId = p.Id;
+                        string capType = p.ControllerType;
+                        pi.Click += (snd, ev) =>
+                        {
+                            _engine.SelectDeviceProfile(null, capType, capId);
+                            _lastProfilesSig = "";
+                            UpdateTray();
+                        };
+                        _subProfiles.DropDownItems.Add(pi);
+                    }
+                }
             }
             _miDesktop.Checked = s.StandaloneDesktop;
             _miGamepad.Checked = !s.StandaloneDesktop;

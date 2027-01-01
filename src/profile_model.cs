@@ -77,38 +77,13 @@ namespace SCXInputBridge
                 case 14: return "QAM (Aux 14)";
                 case 15: return "L2 Full Pull (Aux 15)";
                 case 16: return "R2 Full Pull (Aux 16)";
-                case 35: return "Left Pad Up (Aux 35)";
-                case 36: return "Left Pad Down (Aux 36)";
-                case 37: return "Left Pad Left (Aux 37)";
-                case 38: return "Left Pad Right (Aux 38)";
-                case 39: return "Right Pad Up (Aux 39)";
-                case 40: return "Right Pad Down (Aux 40)";
-                case 41: return "Right Pad Left (Aux 41)";
-                case 42: return "Right Pad Right (Aux 42)";
-                case 43: return "A (Aux 43)";
-                case 44: return "B (Aux 44)";
-                case 45: return "X (Aux 45)";
-                case 46: return "Y (Aux 46)";
-                case 47: return "L1 (Aux 47)";
-                case 48: return "R1 (Aux 48)";
-                case 49: return "View (Aux 49)";
-                case 50: return "Menu (Aux 50)";
-                case 51: return "L3 (Aux 51)";
-                case 52: return "R3 (Aux 52)";
-                case 53: return "D-Pad Up (Aux 53)";
-                case 54: return "D-Pad Down (Aux 54)";
-                case 55: return "D-Pad Left (Aux 55)";
-                case 56: return "D-Pad Right (Aux 56)";
             }
-            if (btn >= 17 && btn <= 25) return "Left Pad Grid " + (btn - 16) + " (Aux " + btn + ")";
-            if (btn >= 26 && btn <= 34) return "Right Pad Grid " + (btn - 25) + " (Aux " + btn + ")";
-            if (btn >= 57 && btn <= 64) return "Aux Custom " + (btn - 56) + " (Aux " + btn + ")";
             return btn > 0 ? ("Aux Button " + btn) : "Aux (Auto)";
         }
 
         public static int DefaultButtonForControl(string slotOrId)
         {
-            if (string.IsNullOrEmpty(slotOrId)) return 57;
+            if (string.IsNullOrEmpty(slotOrId)) return 0;
             string k = slotOrId;
             if (k.StartsWith("B_", StringComparison.Ordinal)) k = k.Substring(2);
             switch (k)
@@ -129,31 +104,7 @@ namespace SCXInputBridge
                 case "Qam": return 14;
                 case "LT_full": case "LT_F": return 15;
                 case "RT_full": case "RT_F": return 16;
-                case "LT_S": return 15;
-                case "RT_S": return 16;
-                case "LP_u": case "LP_DU": return 35;
-                case "LP_d": case "LP_DD": return 36;
-                case "LP_l": case "LP_DL": return 37;
-                case "LP_r": case "LP_DR": return 38;
-                case "RP_u": case "RP_DU": return 39;
-                case "RP_d": case "RP_DD": return 40;
-                case "RP_l": case "RP_DL": return 41;
-                case "RP_r": case "RP_DR": return 42;
-                case "A": return 43;
-                case "B": return 44;
-                case "X": return 45;
-                case "Y": return 46;
-                case "L1": return 47;
-                case "R1": return 48;
-                case "View": return 49;
-                case "Menu": return 50;
-                case "L3": case "LS_click": return 51;
-                case "R3": case "RS_click": return 52;
-                case "DpadUp": return 53;
-                case "DpadDown": return 54;
-                case "DpadLeft": return 55;
-                case "DpadRight": return 56;
-                default: return 57;
+                default: return 0;
             }
         }
     }
@@ -275,7 +226,8 @@ namespace SCXInputBridge
         AsJoystickRight = 2,
         AsJoystickLeft = 3,
         UdpPlugin = 4,
-        AuxJoystick = 5
+        AuxJoystick = 5,
+        Muted = 6
     }
 
     internal enum GyroActivation
@@ -526,7 +478,7 @@ namespace SCXInputBridge
         {
             BindingTarget t = new BindingTarget();
             t.Kind = OutputKind.AuxButton;
-            t.AuxButton = Math.Max(0, Math.Min(64, button));
+            t.AuxButton = Math.Max(0, Math.Min(16, button));
             return t;
         }
 
@@ -1286,27 +1238,8 @@ namespace SCXInputBridge
             p.ControllerType = isDeck ? ControllerTypes.TypeSteamDeck : ControllerTypes.TypeSteamController;
             p.BuiltIn = true;
             ActionSetConfig s = new ActionSetConfig("Default");
-            s.SetButton(ControlSlot.L4, ButtonBinding.Aux(1));
-            s.SetButton(ControlSlot.R4, ButtonBinding.Aux(2));
-            s.SetButton(ControlSlot.L5, ButtonBinding.Aux(3));
-            s.SetButton(ControlSlot.R5, ButtonBinding.Aux(4));
-            if (!isDeck)
-            {
-                s.SetButton(ControlSlot.LeftGripTouch, ButtonBinding.Aux(11));
-                s.SetButton(ControlSlot.RightGripTouch, ButtonBinding.Aux(12));
-            }
-            s.LeftStick.TouchAction = ButtonBinding.Aux(9);
-            s.RightStick.TouchAction = ButtonBinding.Aux(10);
-            s.LeftPad.Mode = PadMode.AuxJoystick;
-            s.LeftPad.AuxStyle = AuxPadStyle.SpringCenter;
-            s.LeftPad.AuxAxisX = AuxAxisId.X;
-            s.LeftPad.AuxAxisY = AuxAxisId.Y;
-            s.LeftPad.ClickAction = ButtonBinding.Aux(5);
-            s.RightPad.Mode = PadMode.AuxJoystick;
-            s.RightPad.AuxStyle = AuxPadStyle.SpringCenter;
-            s.RightPad.AuxAxisX = AuxAxisId.Z;
-            s.RightPad.AuxAxisY = AuxAxisId.Rx;
-            s.RightPad.ClickAction = ButtonBinding.Aux(6);
+            s.LeftPad.Mode = PadMode.Disabled;
+            s.RightPad.Mode = PadMode.Disabled;
             s.Gyro.Mode = GyroMode.Off;
             p.ActionSets.Add(s);
 
@@ -1603,7 +1536,7 @@ namespace SCXInputBridge
                 a.Target.Mouse = ParseEnum(an.GetString("mouse", ""), MouseAction.None);
                 a.Target.ActionSetName = an.GetString("set_name", "");
                 a.Target.ActionSetHold = an.GetInt("set_hold", 0) != 0;
-                a.Target.AuxButton = Math.Max(0, Math.Min(64, an.GetInt("aux_btn", 0)));
+                a.Target.AuxButton = Math.Max(0, Math.Min(16, an.GetInt("aux_btn", 0)));
                 b.Activators.Add(a);
             }
             if (b.Activators.Count == 0) b.Activators.Add(new ActivatorEntry());
@@ -1833,11 +1766,9 @@ namespace SCXInputBridge
                 _profiles.Add(steamDesk);
                 _profiles.Add(ProfilePresets.CreateDefaultXbox());
                 _profiles.Add(ProfilePresets.CreateFpsGyro());
-                _profiles.Add(ProfilePresets.CreateUdpGremlin());
                 _profiles.Add(deckDesk);
                 _profiles.Add(ProfilePresets.CreateDeckDefaultXbox());
                 _profiles.Add(ProfilePresets.CreateDeckFpsGyro());
-                _profiles.Add(ProfilePresets.CreateDeckUdpGremlin());
 
                 try
                 {
@@ -1894,6 +1825,10 @@ namespace SCXInputBridge
             {
                 if (!string.IsNullOrEmpty(id))
                 {
+                    if (string.Equals(id, "builtin_udp_gremlin", StringComparison.OrdinalIgnoreCase))
+                        id = "builtin_default";
+                    else if (string.Equals(id, "builtin_deck_udp_gremlin", StringComparison.OrdinalIgnoreCase))
+                        id = "builtin_deck_default";
                     for (int i = 0; i < _profiles.Count; i++)
                         if (string.Equals(_profiles[i].Id, id, StringComparison.OrdinalIgnoreCase))
                             return _profiles[i];
