@@ -426,6 +426,7 @@ namespace SCXInputBridge
         public const uint MagicDeckFrame = 0x53434432;         // "SCD2" (68 B)
         public const uint MagicDeckFrameRaw = 0x53434433;      // "SCD3" (132 B, includes raw 64B Neptune HID)
         public const uint MagicDeckBye = 0x53434434;           // "SCD4" (20 B)
+        public const uint MagicDeckTouch = 0x53434454;         // "SCDT" (104 B, 10-slot multi-touch snapshot)
         public const uint MagicDeckHapticRaw = 0x53434448;     // "SCDH" (68 B, PC->Deck raw 64B Valve haptic/rumble)
 
         public const byte FlagHidConnected = 0x01;
@@ -2086,6 +2087,7 @@ namespace SCXInputBridge
         private volatile bool _steamYielded = false;
         private volatile bool _testIsolate = false;
         private volatile bool _externalX360Detected = false;
+        private readonly RemoteTouchInjector _remoteTouch = new RemoteTouchInjector();
 
         private long _lastLegacyMs = 0;
         private bool _legacyNonZero = false;
@@ -3375,6 +3377,22 @@ namespace SCXInputBridge
 
                         ProcessSessionPacket(sess, ref st, readTicks, nowMs);
                     }
+                    else if (magic == Protocol.MagicDeckTouch && data.Length == 104)
+                    {
+                        uint devId;
+                        bool notPaired;
+                        if (!DeckPairing.VerifyAuthenticatedFrame(data, data.Length, remote, out devId, out notPaired))
+                        {
+                            if (DeckPairing.ShouldSendUnpaired(remote))
+                            {
+                                uint reason = notPaired ? DeckPairingManager.UnpairedReasonNotPaired : DeckPairingManager.UnpairedReasonInvalidMac;
+                                byte[] scdu = DeckPairingManager.BuildUnpairedPacket(devId, reason);
+                                lock (_remoteSendLock) { _remoteDeckUdp.Send(scdu, scdu.Length, remote); }
+                            }
+                            continue;
+                        }
+                        _remoteTouch.ProcessTouchPacket(data, nowMs);
+                    }
                     else if (magic == Protocol.MagicDeckBye && data.Length >= 8)
                     {
                         uint devId;
@@ -3390,6 +3408,7 @@ namespace SCXInputBridge
                         }
                         if (gone != null)
                         {
+                            _remoteTouch.ReleaseAllContacts();
                             EnqueueToast(gone.DisplayName + " Disconnected", "Virtual controller removed", Color.FromArgb(148, 163, 184));
                             gone.Dispose();
                         }
@@ -3662,6 +3681,9 @@ namespace SCXInputBridge
                     lock (_sessionsLock) _sessions.Remove(gone.DeviceId);
                     gone.Dispose();
                 }
+                if (removeRemote.Count > 0)
+                    _remoteTouch.ReleaseAllContacts();
+                _remoteTouch.CheckWatchdog(nowMs);
 
                 if ((nowMs - lastHeartbeatMs) >= StatusHeartbeatMs)
                 {
@@ -3679,6 +3701,7 @@ namespace SCXInputBridge
         public void Dispose()
         {
             _running = false;
+            _remoteTouch.ReleaseAllContacts();
             CloseRemoteDeckUdp();
             try { if (_primaryBus.Udp != null) _primaryBus.Udp.Close(); } catch { }
             try { if (_deckBus.Udp != null) _deckBus.Udp.Close(); } catch { }

@@ -134,6 +134,18 @@ Shared auth invariant for `SCD2` (68 B) and `SCD3` (132 B): `frame_seq32` is at 
 - `4..67`: Raw 64-byte Valve HID Feature Report received from Windows `steam.exe`.
 - Strictly whitelisted on **both** sender and receiver to tactile feedback opcodes only: `0x8F` (`ID_TRIGGER_HAPTIC_PULSE`), `0xEA` (`ID_TRIGGER_HAPTIC_CMD`), `0xEB` (`ID_TRIGGER_RUMBLE_CMD`). Configuration opcodes (`0x81`, `0x85`, `0x87`, `0x8E`, etc.) are never forwarded or written to `/dev/hidraw2`.
 
+### 4.12 Authenticated `SCDT` — 10-Slot Multi-Touch Snapshot (Deck → PC, 104 B `<IBBBB80sIIQ`)
+Sent **only** during active streaming (Moonlight / Artemis / Vibemis / Steam Remote Play / Steam Link) when `stream_touchscreen` is enabled.
+- `0..3`: `magic` (`0x53434454` = `"SCDT"`)
+- `4`: `uint8` `version` (`1`)
+- `5`: `uint8` `flags` (`0x01` = `TOUCH_FLAG_GRABBED`, `0x02` = `TOUCH_FLAG_CLEAR_ALL`)
+- `6`: `uint8` `active_count` (`0..10`)
+- `7`: `uint8` `reserved` (`0`)
+- `8..87`: 10 × 8-byte contact slots (`<BBHHBB`: `slot_id`, `active (0/1)`, `x_u16 [0..65535]`, `y_u16 [0..65535]`, `pressure_u8`, `major_u8`), normalized to **landscape 16:10** (`FTS3528` portrait `800×1280` auto-rotated `[0 1 0; -1 0 1]`).
+- `88..91`: `uint32` `frame_seq32` (`len - 16`)
+- `92..95`: `uint32` `device_id` (`len - 12`)
+- `96..103`: `uint64` `auth_tag64` = `uint64_le(HMAC_SHA256(pair_key, pkt[0:96])[:8])` (`len - 8`).
+
 ---
 
 ## 5. Flags, Apollo/Sunshine Suppression, Native Steam Input, & System Button Filtering

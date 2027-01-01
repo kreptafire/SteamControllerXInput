@@ -617,7 +617,7 @@ namespace SCXInputBridge
         {
             deviceId = 0;
             notPaired = false;
-            if (len != 68 && len != 132)
+            if (len != 68 && len != 132 && len != 104)
             {
                 if (len >= 16) deviceId = BitConverter.ToUInt32(data, len - 12);
                 notPaired = true;
