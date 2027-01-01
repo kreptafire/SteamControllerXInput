@@ -5,11 +5,11 @@ New-Item -ItemType Directory -Force -Path $dist | Out-Null
 $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 
 Write-Host "[1/2] Building sc_xinput_bridge.exe..."
-& $csc /nologo /optimize+ /warn:4 /target:winexe /r:System.Windows.Forms.dll /r:System.Drawing.dll "/out:$dist\sc_xinput_bridge.exe" "$root\src\sc_xinput_bridge.cs"
+& $csc /nologo /optimize+ /warn:4 /target:winexe "/win32icon:$root\assets\app.ico" /r:System.Windows.Forms.dll /r:System.Drawing.dll "/out:$dist\sc_xinput_bridge.exe" "$root\src\sc_xinput_bridge.cs"
 if ($LASTEXITCODE -ne 0) { throw "sc_xinput_bridge.exe build failed ($LASTEXITCODE)" }
 
 Write-Host "[2/2] Building SteamControllerXInput-Setup.exe..."
-& $csc /nologo /optimize+ /warn:4 /target:winexe /r:System.Windows.Forms.dll /r:System.Drawing.dll `
+& $csc /nologo /optimize+ /warn:4 /target:winexe "/win32icon:$root\assets\app.ico" /r:System.Windows.Forms.dll /r:System.Drawing.dll `
     "/resource:$dist\sc_xinput_bridge.exe,sc_xinput_bridge.exe" `
     "/resource:$root\gremlin\steam_controller_triton.py,steam_controller_triton.py" `
     "/out:$dist\SteamControllerXInput-Setup.exe" `

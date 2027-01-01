@@ -38,6 +38,9 @@ namespace SteamControllerXInputSetup
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool SetupDiDestroyDeviceInfoList(IntPtr DeviceInfoSet);
 
+        [DllImport("shell32.dll")]
+        public static extern void SHChangeNotify(uint wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
+
         public static bool IsViGEmInstalled()
         {
             try
@@ -60,7 +63,7 @@ namespace SteamControllerXInputSetup
     internal static class InstallOps
     {
         public const string AppTitle = "Steam Controller (Xinput)";
-        public const string AppVersion = "1.0.0";
+        public const string AppVersion = "1.1.0";
         public const string Publisher = "kreptafire";
         public const string UninstallKeyName = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SteamControllerXInput";
         public const string OemKeyPath = @"System\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM\VID_045E&PID_028E";
@@ -117,6 +120,7 @@ namespace SteamControllerXInputSetup
             if (!string.IsNullOrEmpty(args))
                 scType.InvokeMember("Arguments", BindingFlags.SetProperty, null, sc, new object[] { args });
             scType.InvokeMember("Description", BindingFlags.SetProperty, null, sc, new object[] { description });
+            scType.InvokeMember("IconLocation", BindingFlags.SetProperty, null, sc, new object[] { targetPath + ",0" });
             scType.InvokeMember("Save", BindingFlags.InvokeMethod, null, sc, null);
         }
 
@@ -193,7 +197,7 @@ namespace SteamControllerXInputSetup
                 u.SetValue("DisplayVersion", AppVersion);
                 u.SetValue("Publisher", Publisher);
                 u.SetValue("InstallLocation", dir);
-                u.SetValue("DisplayIcon", exePath);
+                u.SetValue("DisplayIcon", exePath + ",0");
                 u.SetValue("UninstallString", "\"" + uninstPath + "\" /uninstall");
                 u.SetValue("QuietUninstallString", "\"" + uninstPath + "\" /uninstall /silent");
                 u.SetValue("URLInfoAbout", "https://github.com/kreptafire/SteamControllerXInput");
@@ -202,6 +206,8 @@ namespace SteamControllerXInputSetup
                 u.SetValue("NoModify", 1, RegistryValueKind.DWord);
                 u.SetValue("NoRepair", 1, RegistryValueKind.DWord);
             }
+
+            try { Native.SHChangeNotify(0x08000000u, 0x0000u, IntPtr.Zero, IntPtr.Zero); } catch { }
 
             if (launchAfter)
             {
@@ -279,6 +285,7 @@ namespace SteamControllerXInputSetup
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Color.FromArgb(18, 22, 28);
             ForeColor = Color.FromArgb(226, 234, 244);
+            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
             Controls.Add(new Label
             {

@@ -292,6 +292,21 @@ namespace SCXInputBridge
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool DestroyIcon(IntPtr hIcon);
 
+        public const int SW_SHOWNOACTIVATE = 4;
+        public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        public const uint SWP_NOSIZE = 0x0001;
+        public const uint SWP_NOMOVE = 0x0002;
+        public const uint SWP_NOACTIVATE = 0x0010;
+        public const uint SWP_SHOWWINDOW = 0x0040;
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
         public static void SendMouseMove(int dx, int dy)
         {
             if (dx == 0 && dy == 0) return;
@@ -896,6 +911,11 @@ namespace SCXInputBridge
         public uint Serial { get { lock (_ioLock) return _serial; } }
         public bool IsPluggedIn { get { lock (_ioLock) return _handle != Native.INVALID_HANDLE_VALUE && _handle != IntPtr.Zero && _serial != 0; } }
 
+        public static bool IsBusPresent()
+        {
+            return !string.IsNullOrEmpty(FindBusPath());
+        }
+
         public static void EnsureControllerLabel()
         {
             try
@@ -1083,6 +1103,93 @@ namespace SCXInputBridge
 
     internal enum FrictionPreset { Low = 0, Medium = 1, High = 2 }
     internal enum ScrollMode { Circular = 0, Vertical = 1 }
+    internal enum DesktopSwitchBinding
+    {
+        HoldHamburger = 0,
+        HoldView = 1,
+        HoldSteam = 2,
+        HoldQam = 3,
+        ChordSteamHamburger = 4,
+        ChordQamHamburger = 5,
+        ChordBackStart = 6,
+        ChordL4R4 = 7,
+        Disabled = 8
+    }
+
+    internal static class SwitchMeta
+    {
+        public static readonly DesktopSwitchBinding[] All = new DesktopSwitchBinding[]
+        {
+            DesktopSwitchBinding.HoldHamburger,
+            DesktopSwitchBinding.HoldView,
+            DesktopSwitchBinding.HoldSteam,
+            DesktopSwitchBinding.HoldQam,
+            DesktopSwitchBinding.ChordSteamHamburger,
+            DesktopSwitchBinding.ChordQamHamburger,
+            DesktopSwitchBinding.ChordBackStart,
+            DesktopSwitchBinding.ChordL4R4,
+            DesktopSwitchBinding.Disabled
+        };
+
+        public static string Label(DesktopSwitchBinding b)
+        {
+            switch (b)
+            {
+                case DesktopSwitchBinding.HoldHamburger: return "Hold Hamburger (☰)";
+                case DesktopSwitchBinding.HoldView: return "Hold Back (⧉)";
+                case DesktopSwitchBinding.HoldSteam: return "Hold STEAM";
+                case DesktopSwitchBinding.HoldQam: return "Hold QAM (•••)";
+                case DesktopSwitchBinding.ChordSteamHamburger: return "STEAM + ☰ (Chord)";
+                case DesktopSwitchBinding.ChordQamHamburger: return "QAM + ☰ (Chord)";
+                case DesktopSwitchBinding.ChordBackStart: return "Back + Start (Chord)";
+                case DesktopSwitchBinding.ChordL4R4: return "L4 + R4 (Chord)";
+                default: return "Disabled (Tray Only)";
+            }
+        }
+
+        public static bool IsHold(DesktopSwitchBinding b)
+        {
+            return b <= DesktopSwitchBinding.HoldQam;
+        }
+
+        public static uint ButtonMask(DesktopSwitchBinding b)
+        {
+            switch (b)
+            {
+                case DesktopSwitchBinding.HoldHamburger: return Protocol.BtnView;
+                case DesktopSwitchBinding.HoldView: return Protocol.BtnMenu;
+                case DesktopSwitchBinding.HoldSteam: return Protocol.BtnSteam;
+                case DesktopSwitchBinding.HoldQam: return Protocol.BtnQam;
+                case DesktopSwitchBinding.ChordSteamHamburger: return Protocol.BtnSteam | Protocol.BtnView;
+                case DesktopSwitchBinding.ChordQamHamburger: return Protocol.BtnQam | Protocol.BtnView;
+                case DesktopSwitchBinding.ChordBackStart: return Protocol.BtnMenu | Protocol.BtnView;
+                case DesktopSwitchBinding.ChordL4R4: return Protocol.BtnL4 | Protocol.BtnR4;
+                default: return 0;
+            }
+        }
+
+        public static ushort HoldXusbMask(DesktopSwitchBinding b)
+        {
+            if (b == DesktopSwitchBinding.HoldHamburger) return Protocol.XusbStart;
+            if (b == DesktopSwitchBinding.HoldView) return Protocol.XusbBack;
+            return 0;
+        }
+
+        public static ushort HoldDesktopVk(DesktopSwitchBinding b)
+        {
+            if (b == DesktopSwitchBinding.HoldHamburger) return Native.VK_ESCAPE;
+            if (b == DesktopSwitchBinding.HoldView) return Native.VK_TAB;
+            return 0;
+        }
+
+        public static ushort TritonMaskToXusb(uint tritonMask)
+        {
+            ushort m = 0;
+            if ((tritonMask & Protocol.BtnView) != 0) m |= Protocol.XusbStart;
+            if ((tritonMask & Protocol.BtnMenu) != 0) m |= Protocol.XusbBack;
+            return m;
+        }
+    }
 
     internal sealed class SettingsStore
     {
@@ -1096,6 +1203,9 @@ namespace SCXInputBridge
         public bool TrackpadHaptics { get; private set; }
         public double TrackpadSensitivity { get; private set; }
         public ScrollMode LeftPadScrollMode { get; private set; }
+        public DesktopSwitchBinding DesktopSwitch { get; private set; }
+        public int DesktopSwitchHoldMs { get; private set; }
+        public bool ShowModeToasts { get; private set; }
 
         public SettingsStore(string _ignoredExeDir)
         {
@@ -1103,12 +1213,16 @@ namespace SCXInputBridge
             try { Directory.CreateDirectory(appData); } catch { }
             _path = Path.Combine(appData, "settings.ini");
             YieldToSteam = true;
-            StandaloneDesktop = true;
+            // Always start in Controller Mode (never persist Desktop mode across restarts/sleep)
+            StandaloneDesktop = false;
             TrackballEnabled = true;
             TrackballFriction = FrictionPreset.Medium;
             TrackpadHaptics = true;
             TrackpadSensitivity = 1.0;
             LeftPadScrollMode = ScrollMode.Circular;
+            DesktopSwitch = DesktopSwitchBinding.HoldHamburger;
+            DesktopSwitchHoldMs = 850;
+            ShowModeToasts = true;
             Load();
         }
 
@@ -1129,10 +1243,7 @@ namespace SCXInputBridge
                         string val = line.Substring(eq + 1).Trim();
                         if (key.Equals("YieldToSteam", StringComparison.OrdinalIgnoreCase))
                             YieldToSteam = ParseBool(val);
-                        else if (key.Equals("StandaloneProfile", StringComparison.OrdinalIgnoreCase))
-                            StandaloneDesktop = val.Equals("Desktop", StringComparison.OrdinalIgnoreCase);
-                        else if (key.Equals("DesktopTrackpadMouse", StringComparison.OrdinalIgnoreCase))
-                            StandaloneDesktop = ParseBool(val);
+                        // StandaloneProfile / DesktopTrackpadMouse intentionally ignored so startup is always Controller Mode
                         else if (key.Equals("TrackballEnabled", StringComparison.OrdinalIgnoreCase))
                             TrackballEnabled = ParseBool(val);
                         else if (key.Equals("TrackballFriction", StringComparison.OrdinalIgnoreCase))
@@ -1151,6 +1262,20 @@ namespace SCXInputBridge
                         }
                         else if (key.Equals("LeftPadScrollMode", StringComparison.OrdinalIgnoreCase))
                             LeftPadScrollMode = val.Equals("Vertical", StringComparison.OrdinalIgnoreCase) ? ScrollMode.Vertical : ScrollMode.Circular;
+                        else if (key.Equals("DesktopSwitch", StringComparison.OrdinalIgnoreCase))
+                        {
+                            DesktopSwitchBinding parsed;
+                            if (Enum.TryParse(val, true, out parsed))
+                                DesktopSwitch = parsed;
+                        }
+                        else if (key.Equals("DesktopSwitchHoldMs", StringComparison.OrdinalIgnoreCase))
+                        {
+                            int ms;
+                            if (int.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out ms))
+                                DesktopSwitchHoldMs = Math.Max(300, Math.Min(2500, ms));
+                        }
+                        else if (key.Equals("ShowModeToasts", StringComparison.OrdinalIgnoreCase))
+                            ShowModeToasts = ParseBool(val);
                     }
                 }
                 catch { }
@@ -1171,12 +1296,14 @@ namespace SCXInputBridge
                     string[] lines = new string[]
                     {
                         "YieldToSteam=" + (YieldToSteam ? "1" : "0"),
-                        "StandaloneProfile=" + (StandaloneDesktop ? "Desktop" : "Gamepad"),
                         "TrackballEnabled=" + (TrackballEnabled ? "1" : "0"),
                         "TrackballFriction=" + TrackballFriction.ToString(),
                         "TrackpadHaptics=" + (TrackpadHaptics ? "1" : "0"),
                         "TrackpadSensitivity=" + TrackpadSensitivity.ToString("0.00", CultureInfo.InvariantCulture),
-                        "LeftPadScrollMode=" + LeftPadScrollMode.ToString()
+                        "LeftPadScrollMode=" + LeftPadScrollMode.ToString(),
+                        "DesktopSwitch=" + DesktopSwitch.ToString(),
+                        "DesktopSwitchHoldMs=" + DesktopSwitchHoldMs.ToString(CultureInfo.InvariantCulture),
+                        "ShowModeToasts=" + (ShowModeToasts ? "1" : "0")
                     };
                     File.WriteAllLines(_path, lines);
                 }
@@ -1185,12 +1312,15 @@ namespace SCXInputBridge
         }
 
         public void SetYieldToSteam(bool v) { lock (_lock) { YieldToSteam = v; } Save(); }
-        public void SetStandaloneDesktop(bool v) { lock (_lock) { StandaloneDesktop = v; } Save(); }
+        public void SetStandaloneDesktop(bool v) { lock (_lock) { StandaloneDesktop = v; } }
         public void SetTrackballEnabled(bool v) { lock (_lock) { TrackballEnabled = v; } Save(); }
         public void SetTrackballFriction(FrictionPreset v) { lock (_lock) { TrackballFriction = v; } Save(); }
         public void SetTrackpadHaptics(bool v) { lock (_lock) { TrackpadHaptics = v; } Save(); }
         public void SetTrackpadSensitivity(double v) { lock (_lock) { TrackpadSensitivity = v; } Save(); }
         public void SetLeftPadScrollMode(ScrollMode v) { lock (_lock) { LeftPadScrollMode = v; } Save(); }
+        public void SetDesktopSwitch(DesktopSwitchBinding v) { lock (_lock) { DesktopSwitch = v; } Save(); }
+        public void SetDesktopSwitchHoldMs(int ms) { lock (_lock) { DesktopSwitchHoldMs = Math.Max(300, Math.Min(2500, ms)); } Save(); }
+        public void SetShowModeToasts(bool v) { lock (_lock) { ShowModeToasts = v; } Save(); }
     }
 
     internal struct HapticEvent
@@ -1668,6 +1798,13 @@ namespace SCXInputBridge
         public double LatMaxUs;
     }
 
+    internal struct ToastMessage
+    {
+        public string Title;
+        public string Subtitle;
+        public Color Accent;
+    }
+
     internal sealed class DriverEngine : IDisposable
     {
         private const int WatchdogMs = 350;
@@ -1675,13 +1812,15 @@ namespace SCXInputBridge
         private const int KeepaliveMs = 120;
         private const int MaintIntervalMs = 2500;
         private const int StatusHeartbeatMs = 200;
-        private const long HamburgerHoldMs = 850;
+        private const long HidSleepTimeoutMs = 2000;
 
         public readonly SettingsStore Settings;
         private readonly ViGEmX360 _pad = new ViGEmX360();
         private readonly DesktopEmulator _desktop = new DesktopEmulator();
         private readonly object _stateLock = new object();
         private readonly object _subLock = new object();
+        private readonly object _toastLock = new object();
+        private readonly Queue<ToastMessage> _toasts = new Queue<ToastMessage>();
 
         private volatile bool _running = false;
         private Thread _udpThread;
@@ -1709,11 +1848,14 @@ namespace SCXInputBridge
         private readonly object _hidOpLock = new object();
 
         private uint _prevRawBtns = 0;
-        private bool _viewDown = false;
-        private long _viewDownMs = 0;
-        private bool _viewHoldFired = false;
-        private long _gamepadStartPulseUntilMs = 0;
+        private bool _switchDown = false;
+        private long _switchDownMs = 0;
+        private bool _switchFired = false;
+        private uint _suppressMask = 0;
+        private ushort _tapPulseXusbMask = 0;
+        private long _tapPulseUntilMs = 0;
         private long _secondFlipHapticAtMs = 0;
+        private long _lastHidPacketMs = 0;
 
         private ushort _outBtns = 0;
         private byte _outLt = 0, _outRt = 0;
@@ -1749,7 +1891,9 @@ namespace SCXInputBridge
 
         public bool Start()
         {
-            if (!_pad.Connect())
+            ViGEmX360.EnsureControllerLabel();
+            // Verify ViGEmBus driver is installed without plugging a phantom Xbox 360 controller while sleeping/off
+            if (!ViGEmX360.IsBusPresent())
                 return false;
 
             _udp = new UdpClient(new IPEndPoint(IPAddress.Loopback, Protocol.Port));
@@ -1766,6 +1910,72 @@ namespace SCXInputBridge
             _udpThread.Start();
             _hidThread.Start();
             return true;
+        }
+
+        public void EnqueueToast(string title, string subtitle, Color accent)
+        {
+            if (!Settings.ShowModeToasts) return;
+            lock (_toastLock)
+            {
+                while (_toasts.Count >= 4) _toasts.Dequeue();
+                _toasts.Enqueue(new ToastMessage { Title = title, Subtitle = subtitle, Accent = accent });
+            }
+        }
+
+        public bool TryDequeueToast(out ToastMessage msg)
+        {
+            lock (_toastLock)
+            {
+                if (_toasts.Count > 0)
+                {
+                    msg = _toasts.Dequeue();
+                    return true;
+                }
+            }
+            msg = new ToastMessage();
+            return false;
+        }
+
+        public void SetStandaloneMode(bool desktop, bool showToast)
+        {
+            bool changed = Settings.StandaloneDesktop != desktop;
+            Settings.SetStandaloneDesktop(desktop);
+            if (changed)
+            {
+                if (desktop) ZeroPad(false);
+                else _desktop.ReleaseAll();
+                if (showToast) ShowModeToast(desktop);
+            }
+        }
+
+        private void ShowModeToast(bool desktop)
+        {
+            if (desktop)
+            {
+                EnqueueToast(
+                    "Desktop Mode",
+                    "Mouse + Trackball  •  " + SwitchMeta.Label(Settings.DesktopSwitch),
+                    Color.FromArgb(120, 92, 245));
+            }
+            else
+            {
+                EnqueueToast(
+                    "Controller Mode",
+                    "Steam Controller (Xinput)  •  Xbox 360",
+                    Color.FromArgb(32, 168, 92));
+            }
+        }
+
+        private void FlipStandaloneMode(long nowMs)
+        {
+            bool nextDesk = !Settings.StandaloneDesktop;
+            Settings.SetStandaloneDesktop(nextDesk);
+            _desktopActiveNow = nextDesk;
+            _desktop.ReleaseAll();
+            ZeroPad(true);
+            FireHaptic(new HapticEvent { Fire = true, Side = Protocol.HapticSideBoth, Cmd = Protocol.HapticCmdClick, GainDb = -6 });
+            _secondFlipHapticAtMs = nowMs + 90;
+            ShowModeToast(nextDesk);
         }
 
         private byte CurrentFlags(bool hasState)
@@ -1908,29 +2118,44 @@ namespace SCXInputBridge
 
         private void WatcherLoop()
         {
+            bool prevYielded = _steamYielded;
             while (_running)
             {
                 bool steamUp = false;
-                bool gremlinUp = false;
                 try { var ps = Process.GetProcessesByName("steam"); steamUp = ps != null && ps.Length > 0; } catch { }
-                try { var pg = Process.GetProcessesByName("joystick_gremlin"); gremlinUp = pg != null && pg.Length > 0; } catch { }
 
                 _steamRunning = steamUp;
                 bool wantYield = steamUp && Settings.YieldToSteam;
                 _steamYielded = wantYield;
+
+                if (wantYield != prevYielded)
+                {
+                    prevYielded = wantYield;
+                    if (wantYield)
+                        EnqueueToast("Yielded to Steam", "Driver paused while Steam is open", Color.FromArgb(215, 140, 32));
+                    else if (_hidConnected)
+                        EnqueueToast("Resumed from Steam", "Steam Controller (Xinput) active", Color.FromArgb(32, 168, 92));
+                }
 
                 if (wantYield)
                 {
                     ZeroPad(false);
                     _desktop.ReleaseAll();
                     _desktopActiveNow = false;
-                    if (!gremlinUp && _pad.IsPluggedIn)
+                    if (_pad.IsPluggedIn)
                         _pad.Disconnect();
                 }
                 else
                 {
-                    if (!_pad.IsPluggedIn)
-                        _pad.Reconnect();
+                    // Only expose virtual Xbox 360 in Windows Game Controllers while the physical controller is awake
+                    bool wantPad = _hidConnected;
+                    if (wantPad && !_pad.IsPluggedIn)
+                        _pad.Connect();
+                    else if (!wantPad && _pad.IsPluggedIn)
+                    {
+                        ZeroPad(false);
+                        _pad.Disconnect();
+                    }
                 }
 
                 RefreshRateMetrics(_sw.ElapsedMilliseconds);
@@ -1997,18 +2222,18 @@ namespace SCXInputBridge
             try { _udp.Send(_pushBuf, _pushBuf.Length, ep); lock (_stateLock) { _udpCountWindow++; } } catch { }
         }
 
-        private void ApplyStateToX360(ref TritonState st, long readDoneTicks, long nowMs, bool delayStartForFlip)
+        private void ApplyStateToX360(ref TritonState st, long readDoneTicks, long nowMs, ushort suppressXusbMask)
         {
             short lx, ly, rx, ry;
             Protocol.ApplyRadialDeadzone(st.Lsx, st.Lsy, Protocol.StickDeadzone, out lx, out ly);
             Protocol.ApplyRadialDeadzone(st.Rsx, st.Rsy, Protocol.StickDeadzone, out rx, out ry);
             ushort outBtns = Protocol.MapButtonsToXusb(st.Buttons);
-            if (delayStartForFlip)
-            {
-                outBtns = (ushort)(outBtns & ~Protocol.XusbStart);
-                if (nowMs < _gamepadStartPulseUntilMs)
-                    outBtns |= Protocol.XusbStart;
-            }
+            if (suppressXusbMask != 0)
+                outBtns = (ushort)(outBtns & ~suppressXusbMask);
+            if (_tapPulseXusbMask != 0 && nowMs < _tapPulseUntilMs)
+                outBtns |= _tapPulseXusbMask;
+            else if (_tapPulseXusbMask != 0 && nowMs >= _tapPulseUntilMs)
+                _tapPulseXusbMask = 0;
             byte outLt = Protocol.MapTriggerToByte(st.TrigL);
             byte outRt = Protocol.MapTriggerToByte(st.TrigR);
             short outLx = lx, outLy = ly, outRx = rx, outRy = ry;
@@ -2046,7 +2271,13 @@ namespace SCXInputBridge
                 if (!dev.Open()) { dev.Dispose(); continue; }
                 byte[] buf;
                 int n = dev.ReadPacket(120, out buf);
-                if (n > 0) return dev;
+                if (n > 0)
+                {
+                    TritonState probeSt;
+                    byte probeBatt;
+                    bool awake = TritonHidDevice.ParsePacket(buf, n, out probeSt, out probeBatt) || probeBatt <= 100;
+                    if (awake) return dev;
+                }
                 dev.Dispose();
             }
             return null;
@@ -2066,7 +2297,11 @@ namespace SCXInputBridge
             _hidPid = 0;
             _hasLastSeq = false;
             _prevRawBtns = 0;
-            _viewDown = false;
+            _switchDown = false;
+            _switchFired = false;
+            _suppressMask = 0;
+            _tapPulseXusbMask = 0;
+            _tapPulseUntilMs = 0;
             _desktopActiveNow = false;
             _desktop.ReleaseAll();
         }
@@ -2092,6 +2327,7 @@ namespace SCXInputBridge
                 if (_steamYielded)
                 {
                     if (_activeHid != null) { CloseActiveHid(); ZeroPad(false); }
+                    if (_pad.IsPluggedIn) _pad.Disconnect();
                     if (nowMs - lastHbMs >= StatusHeartbeatMs) { PushStatusHeartbeat(); lastHbMs = nowMs; }
                     Thread.Sleep(100);
                     continue;
@@ -2100,7 +2336,7 @@ namespace SCXInputBridge
                 if (_activeHid == null)
                 {
                     if (nowMs - lastHbMs >= StatusHeartbeatMs) { PushStatusHeartbeat(); lastHbMs = nowMs; }
-                    if (nowMs - lastProbeMs < 750) { Thread.Sleep(40); continue; }
+                    if (nowMs - lastProbeMs < 400) { Thread.Sleep(40); continue; }
                     lastProbeMs = nowMs;
                     TritonHidDevice found = OpenActiveSlot();
                     if (found != null)
@@ -2108,8 +2344,19 @@ namespace SCXInputBridge
                         lock (_hidOpLock) { _activeHid = found; }
                         _hidConnected = true;
                         _hidPid = found.Info.Pid;
+                        _lastHidPacketMs = _sw.ElapsedMilliseconds;
+                        // Always wake into Controller Mode
+                        Settings.SetStandaloneDesktop(false);
+                        _desktopActiveNow = false;
+                        _desktop.ReleaseAll();
+                        if (!_steamYielded && !_pad.IsPluggedIn)
+                            _pad.Connect();
                         found.SendMaintenance(true);
                         lastMaintMs = _sw.ElapsedMilliseconds;
+                        string battSuffix = (_batteryPct >= 1 && _batteryPct <= 100) ? ("  •  Batt " + _batteryPct + "%") : "";
+                        EnqueueToast("Controller Mode", "Steam Controller (Xinput) connected" + battSuffix, Color.FromArgb(32, 168, 92));
+                        PushStatusHeartbeat();
+                        lastHbMs = _sw.ElapsedMilliseconds;
                     }
                     continue;
                 }
@@ -2135,6 +2382,8 @@ namespace SCXInputBridge
                 {
                     CloseActiveHid();
                     ZeroPad(false);
+                    if (_pad.IsPluggedIn) _pad.Disconnect();
+                    EnqueueToast("Controller Disconnected", "Virtual Xbox 360 gamepad removed", Color.FromArgb(110, 120, 136));
                     PushStatusHeartbeat();
                     lastHbMs = nowMs;
                     continue;
@@ -2142,12 +2391,22 @@ namespace SCXInputBridge
 
                 if (n == 0)
                 {
+                    if ((nowMs - _lastHidPacketMs) >= HidSleepTimeoutMs)
+                    {
+                        CloseActiveHid();
+                        ZeroPad(false);
+                        if (_pad.IsPluggedIn) _pad.Disconnect();
+                        EnqueueToast("Controller Sleeping", "Virtual Xbox 360 gamepad removed", Color.FromArgb(110, 120, 136));
+                        PushStatusHeartbeat();
+                        lastHbMs = nowMs;
+                        continue;
+                    }
                     _desktop.TickPulses(nowMs);
                     if (_desktopActiveNow)
                         _desktop.TickCoasting(nowSec, Settings, FireHaptic);
-                    else if (_gamepadStartPulseUntilMs > 0 && nowMs >= _gamepadStartPulseUntilMs)
+                    else if (_tapPulseXusbMask != 0 && nowMs >= _tapPulseUntilMs)
                     {
-                        _gamepadStartPulseUntilMs = 0;
+                        _tapPulseXusbMask = 0;
                         ZeroPad(false);
                     }
                     if (nowMs - lastHbMs >= StatusHeartbeatMs) { PushStatusHeartbeat(); lastHbMs = nowMs; }
@@ -2158,9 +2417,14 @@ namespace SCXInputBridge
                 byte batt;
                 if (!TritonHidDevice.ParsePacket(buf, n, out st, out batt))
                 {
-                    if (batt <= 100) _batteryPct = batt;
+                    if (batt <= 100)
+                    {
+                        _batteryPct = batt;
+                        _lastHidPacketMs = nowMs;
+                    }
                     continue;
                 }
+                _lastHidPacketMs = nowMs;
 
                 lock (_stateLock)
                 {
@@ -2185,9 +2449,11 @@ namespace SCXInputBridge
                     }
                     ZeroPad(false);
                     _prevRawBtns = st.Buttons;
-                    _viewDown = false;
-                    _viewHoldFired = false;
-                    _gamepadStartPulseUntilMs = 0;
+                    _switchDown = false;
+                    _switchFired = false;
+                    _suppressMask = 0;
+                    _tapPulseXusbMask = 0;
+                    _tapPulseUntilMs = 0;
                     PushState(ref st);
                     lastHbMs = nowMs;
                     continue;
@@ -2212,45 +2478,80 @@ namespace SCXInputBridge
                     else _desktop.ReleaseAll();
                 }
 
-                // Hold Hamburger (BTN_VIEW) for 0.85s when no game client is focused to flip Desktop <-> Gamepad
+                // Customizable Desktop <-> Controller switch when no game client is focused
+                ushort suppressXusbMask = 0;
                 if (!appFocused)
                 {
-                    bool vNow = (st.Buttons & Protocol.BtnView) != 0;
-                    bool vPrev = (prevBtns & Protocol.BtnView) != 0;
-                    if (vNow && !vPrev)
+                    DesktopSwitchBinding swBind = Settings.DesktopSwitch;
+                    uint swMask = SwitchMeta.ButtonMask(swBind);
+                    if (swBind == DesktopSwitchBinding.Disabled || swMask == 0)
                     {
-                        _viewDown = true;
-                        _viewDownMs = nowMs;
-                        _viewHoldFired = false;
+                        _switchDown = false;
+                        _switchFired = false;
+                        _suppressMask = 0;
                     }
-                    else if (vNow && _viewDown && !_viewHoldFired && (nowMs - _viewDownMs) >= HamburgerHoldMs)
+                    else if (SwitchMeta.IsHold(swBind))
                     {
-                        _viewHoldFired = true;
-                        bool nextDesk = !Settings.StandaloneDesktop;
-                        Settings.SetStandaloneDesktop(nextDesk);
-                        _desktopActiveNow = nextDesk;
-                        _desktop.ReleaseAll();
-                        ZeroPad(true);
-                        FireHaptic(new HapticEvent { Fire = true, Side = Protocol.HapticSideBoth, Cmd = Protocol.HapticCmdClick, GainDb = -6 });
-                        _secondFlipHapticAtMs = nowMs + 90;
-                    }
-                    else if (!vNow && vPrev)
-                    {
-                        if (_viewDown && !_viewHoldFired)
+                        _suppressMask = 0;
+                        suppressXusbMask = SwitchMeta.HoldXusbMask(swBind);
+                        bool bNow = (st.Buttons & swMask) != 0;
+                        bool bPrev = (prevBtns & swMask) != 0;
+                        if (bNow && !bPrev)
                         {
-                            if (useDesktop)
-                                _desktop.PulseKey(Native.VK_ESCAPE, false, nowMs, 60);
-                            else
-                                _gamepadStartPulseUntilMs = nowMs + 60;
+                            _switchDown = true;
+                            _switchDownMs = nowMs;
+                            _switchFired = false;
                         }
-                        _viewDown = false;
+                        else if (bNow && _switchDown && !_switchFired && (nowMs - _switchDownMs) >= Settings.DesktopSwitchHoldMs)
+                        {
+                            _switchFired = true;
+                            FlipStandaloneMode(nowMs);
+                        }
+                        else if (!bNow && bPrev)
+                        {
+                            if (_switchDown && !_switchFired)
+                            {
+                                if (useDesktop)
+                                {
+                                    ushort vk = SwitchMeta.HoldDesktopVk(swBind);
+                                    if (vk != 0) _desktop.PulseKey(vk, false, nowMs, 60);
+                                }
+                                else if (suppressXusbMask != 0)
+                                {
+                                    _tapPulseXusbMask = suppressXusbMask;
+                                    _tapPulseUntilMs = nowMs + 60;
+                                }
+                            }
+                            _switchDown = false;
+                        }
+                    }
+                    else
+                    {
+                        _switchDown = false;
+                        _switchFired = false;
+                        bool cNow = (st.Buttons & swMask) == swMask;
+                        bool cPrev = (prevBtns & swMask) == swMask;
+                        if (cNow && !cPrev)
+                        {
+                            _suppressMask = swMask;
+                            FlipStandaloneMode(nowMs);
+                        }
+                        if (_suppressMask != 0)
+                        {
+                            if ((st.Buttons & _suppressMask) == 0)
+                                _suppressMask = 0;
+                            else
+                                suppressXusbMask = SwitchMeta.TritonMaskToXusb(_suppressMask);
+                        }
                     }
                 }
                 else
                 {
-                    _viewDown = false;
-                    _viewHoldFired = false;
-                    _gamepadStartPulseUntilMs = 0;
+                    _switchDown = false;
+                    _switchFired = false;
+                    _suppressMask = 0;
+                    _tapPulseXusbMask = 0;
+                    _tapPulseUntilMs = 0;
                 }
 
                 if (_desktopActiveNow)
@@ -2259,7 +2560,7 @@ namespace SCXInputBridge
                 }
                 else
                 {
-                    ApplyStateToX360(ref st, readDoneTicks, nowMs, !appFocused);
+                    ApplyStateToX360(ref st, readDoneTicks, nowMs, suppressXusbMask);
                 }
 
                 // Forward full raw packet to subscribed Gremlin client (even on desktop so SC refocus works immediately)
@@ -2437,6 +2738,7 @@ namespace SCXInputBridge
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = BgCol;
             ForeColor = TextCol;
+            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
             _chkIsolate = new CheckBox
             {
@@ -2894,15 +3196,131 @@ namespace SCXInputBridge
         }
     }
 
+    internal sealed class ModeToastForm : Form
+    {
+        private readonly System.Windows.Forms.Timer _animTimer;
+        private readonly Stopwatch _animSw = new Stopwatch();
+        private readonly Font _fTitle = new Font("Segoe UI", 10.0f, FontStyle.Bold);
+        private readonly Font _fSub = new Font("Segoe UI", 8.5f, FontStyle.Regular);
+        private string _title = "";
+        private string _subtitle = "";
+        private Color _accent = Color.FromArgb(32, 168, 92);
+
+        public ModeToastForm()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            TopMost = true;
+            DoubleBuffered = true;
+            StartPosition = FormStartPosition.Manual;
+            Size = new Size(320, 72);
+            BackColor = Color.FromArgb(20, 24, 32);
+            Opacity = 0.0;
+
+            _animTimer = new System.Windows.Forms.Timer { Interval = 20 };
+            _animTimer.Tick += OnAnimTick;
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                // WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_TOPMOST
+                cp.ExStyle |= 0x08000000 | 0x00000080 | 0x00000020 | 0x00000008;
+                return cp;
+            }
+        }
+
+        public void ShowMessage(string title, string subtitle, Color accent)
+        {
+            _title = title ?? "";
+            _subtitle = subtitle ?? "";
+            _accent = accent;
+            Rectangle wa = Screen.PrimaryScreen.WorkingArea;
+            Location = new Point(wa.Right - Width - 18, wa.Bottom - Height - 18);
+            Opacity = 0.0;
+            if (!IsHandleCreated) CreateHandle();
+            Native.ShowWindow(Handle, Native.SW_SHOWNOACTIVATE);
+            Native.SetWindowPos(Handle, Native.HWND_TOPMOST, Left, Top, Width, Height,
+                Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW | Native.SWP_NOMOVE | Native.SWP_NOSIZE);
+            _animSw.Restart();
+            _animTimer.Start();
+            Invalidate();
+        }
+
+        private void OnAnimTick(object sender, EventArgs e)
+        {
+            long ms = _animSw.ElapsedMilliseconds;
+            const long fadeIn = 120;
+            const long hold = 1800;
+            const long fadeOut = 240;
+            const double peak = 0.94;
+
+            if (ms < fadeIn)
+                Opacity = peak * (ms / (double)fadeIn);
+            else if (ms < fadeIn + hold)
+                Opacity = peak;
+            else if (ms < fadeIn + hold + fadeOut)
+                Opacity = peak * (1.0 - ((ms - fadeIn - hold) / (double)fadeOut));
+            else
+            {
+                _animTimer.Stop();
+                Opacity = 0.0;
+                Hide();
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Color.FromArgb(20, 24, 32));
+
+            using (Pen border = new Pen(Color.FromArgb(46, 56, 72), 1f))
+                g.DrawRectangle(border, 0, 0, Width - 1, Height - 1);
+            using (SolidBrush bar = new SolidBrush(_accent))
+                g.FillRectangle(bar, 0, 0, 5, Height);
+
+            // Mini status badge
+            using (SolidBrush badgeBg = new SolidBrush(Color.FromArgb(45, _accent)))
+                g.FillEllipse(badgeBg, 16, 19, 34, 34);
+            using (Pen badgeRing = new Pen(_accent, 2.2f))
+                g.DrawEllipse(badgeRing, 18, 21, 30, 30);
+            using (SolidBrush core = new SolidBrush(_accent))
+                g.FillEllipse(core, 28, 31, 10, 10);
+
+            using (SolidBrush tb = new SolidBrush(Color.FromArgb(236, 242, 248)))
+                g.DrawString(_title, _fTitle, tb, new RectangleF(62, 14, Width - 74, 22));
+            using (SolidBrush sb = new SolidBrush(Color.FromArgb(155, 168, 184)))
+                g.DrawString(_subtitle, _fSub, sb, new RectangleF(62, 38, Width - 74, 20));
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _animTimer.Stop();
+                _animTimer.Dispose();
+                _fTitle.Dispose();
+                _fSub.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
     internal sealed class StatsForm : Form
     {
         private readonly DriverEngine _engine;
         private readonly Action _openTester;
         private readonly System.Windows.Forms.Timer _timer;
+        private readonly Label _lblHeader;
         private readonly Label _lblConn, _lblVigem, _lblSteam, _lblPerf, _lblGremlin, _lblOut;
         private readonly Button _btnDesktop, _btnGamepad;
-        private readonly CheckBox _chkSteam, _chkTrackball, _chkHaptics;
-        private readonly ComboBox _cmbFriction, _cmbSens, _cmbScroll;
+        private readonly CheckBox _chkSteam, _chkTrackball, _chkHaptics, _chkToasts;
+        private readonly ComboBox _cmbFriction, _cmbSens, _cmbScroll, _cmbSwitch, _cmbHoldMs;
         private bool _updatingUi = false;
 
         public StatsForm(DriverEngine engine, Action openTester)
@@ -2910,30 +3328,32 @@ namespace SCXInputBridge
             _engine = engine;
             _openTester = openTester;
             Text = "Steam Controller (Xinput) — Live Stats & Trackpad Options";
-            Size = new Size(478, 508);
+            ClientSize = new Size(464, 504);
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Color.FromArgb(18, 22, 28);
             ForeColor = Color.FromArgb(225, 232, 240);
+            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
             Font mono = new Font("Consolas", 9.0f);
             Font hdr = new Font("Segoe UI", 9.5f, FontStyle.Bold);
             Font lblFont = new Font("Segoe UI", 8.5f);
 
-            Controls.Add(new Label
+            _lblHeader = new Label
             {
-                Text = "Steam Controller (Xinput) — Hold Hamburger (☰) to Flip Desktop / Gamepad",
+                Text = "Steam Controller (Xinput) — Switch: " + SwitchMeta.Label(_engine.Settings.DesktopSwitch),
                 Font = hdr,
                 ForeColor = Color.FromArgb(90, 210, 255),
                 Location = new Point(14, 10),
-                Size = new Size(444, 20)
-            });
+                Size = new Size(436, 20)
+            };
+            Controls.Add(_lblHeader);
 
             _btnDesktop = new Button { Text = "Desktop Mode (Steam Default)", Location = new Point(14, 36), Size = new Size(212, 30), FlatStyle = FlatStyle.Flat };
             _btnGamepad = new Button { Text = "Gamepad Mode (Xbox 360 Only)", Location = new Point(236, 36), Size = new Size(214, 30), FlatStyle = FlatStyle.Flat };
-            _btnDesktop.Click += (s, e) => { _engine.Settings.SetStandaloneDesktop(true); RefreshNow(); };
-            _btnGamepad.Click += (s, e) => { _engine.Settings.SetStandaloneDesktop(false); RefreshNow(); };
+            _btnDesktop.Click += (s, e) => { _engine.SetStandaloneMode(true, true); RefreshNow(); };
+            _btnGamepad.Click += (s, e) => { _engine.SetStandaloneMode(false, true); RefreshNow(); };
             Controls.Add(_btnDesktop);
             Controls.Add(_btnGamepad);
 
@@ -2970,17 +3390,44 @@ namespace SCXInputBridge
             _cmbScroll.SelectedIndexChanged += (s, e) => { if (!_updatingUi) _engine.Settings.SetLeftPadScrollMode((ScrollMode)_cmbScroll.SelectedIndex); };
             Controls.Add(_cmbScroll);
 
-            _lblConn = MakeReadout(mono, 168, 24);
-            _lblVigem = MakeReadout(mono, 198, 24);
-            _lblSteam = MakeReadout(mono, 228, 24);
-            _lblPerf = MakeReadout(mono, 260, 44);
-            _lblGremlin = MakeReadout(mono, 312, 42);
-            _lblOut = MakeReadout(mono, 362, 58);
+            Controls.Add(new Label { Text = "Switch:", Font = lblFont, Location = new Point(14, 148), Size = new Size(50, 18) });
+            _cmbSwitch = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(64, 145), Size = new Size(162, 22) };
+            for (int i = 0; i < SwitchMeta.All.Length; i++)
+                _cmbSwitch.Items.Add(SwitchMeta.Label(SwitchMeta.All[i]));
+            _cmbSwitch.SelectedIndexChanged += (s, e) =>
+            {
+                if (_updatingUi || _cmbSwitch.SelectedIndex < 0) return;
+                _engine.Settings.SetDesktopSwitch(SwitchMeta.All[_cmbSwitch.SelectedIndex]);
+                RefreshNow();
+            };
+            Controls.Add(_cmbSwitch);
+
+            Controls.Add(new Label { Text = "Hold:", Font = lblFont, Location = new Point(234, 148), Size = new Size(34, 18) });
+            _cmbHoldMs = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(268, 145), Size = new Size(66, 22) };
+            _cmbHoldMs.Items.AddRange(new object[] { "0.50s", "0.85s", "1.20s" });
+            _cmbHoldMs.SelectedIndexChanged += (s, e) =>
+            {
+                if (_updatingUi) return;
+                int ms = _cmbHoldMs.SelectedIndex == 0 ? 500 : (_cmbHoldMs.SelectedIndex == 2 ? 1200 : 850);
+                _engine.Settings.SetDesktopSwitchHoldMs(ms);
+            };
+            Controls.Add(_cmbHoldMs);
+
+            _chkToasts = new CheckBox { Text = "Mode Toasts", Location = new Point(346, 147), Size = new Size(106, 22), ForeColor = ForeColor };
+            _chkToasts.CheckedChanged += (s, e) => { if (!_updatingUi) _engine.Settings.SetShowModeToasts(_chkToasts.Checked); };
+            Controls.Add(_chkToasts);
+
+            _lblConn = MakeReadout(mono, 202, 24);
+            _lblVigem = MakeReadout(mono, 232, 24);
+            _lblSteam = MakeReadout(mono, 262, 24);
+            _lblPerf = MakeReadout(mono, 294, 44);
+            _lblGremlin = MakeReadout(mono, 346, 42);
+            _lblOut = MakeReadout(mono, 396, 58);
 
             Button btnTester = new Button
             {
                 Text = "Open Controller Hardware Tester...",
-                Location = new Point(14, 428),
+                Location = new Point(14, 462),
                 Size = new Size(436, 28),
                 FlatStyle = FlatStyle.Flat,
                 BackColor = Color.FromArgb(28, 72, 108),
@@ -3031,8 +3478,16 @@ namespace SCXInputBridge
             double sens = _engine.Settings.TrackpadSensitivity;
             _cmbSens.SelectedIndex = sens < 0.85 ? 0 : (sens > 1.2 ? 2 : 1);
             _cmbScroll.SelectedIndex = (int)_engine.Settings.LeftPadScrollMode;
+            DesktopSwitchBinding curSw = _engine.Settings.DesktopSwitch;
+            int swIdx = Array.IndexOf(SwitchMeta.All, curSw);
+            _cmbSwitch.SelectedIndex = swIdx >= 0 ? swIdx : 0;
+            int holdMs = _engine.Settings.DesktopSwitchHoldMs;
+            _cmbHoldMs.SelectedIndex = holdMs <= 650 ? 0 : (holdMs >= 1050 ? 2 : 1);
+            _cmbHoldMs.Enabled = SwitchMeta.IsHold(curSw);
+            _chkToasts.Checked = _engine.Settings.ShowModeToasts;
             _updatingUi = false;
 
+            _lblHeader.Text = "Steam Controller (Xinput) — Switch: " + SwitchMeta.Label(curSw);
             StyleToggle(_btnDesktop, s.StandaloneDesktop, Color.FromArgb(95, 75, 195));
             StyleToggle(_btnGamepad, !s.StandaloneDesktop, Color.FromArgb(32, 130, 74));
 
@@ -3042,8 +3497,8 @@ namespace SCXInputBridge
                 : "HID:     Searching / Sleeping";
 
             _lblVigem.Text = s.VigemPlugged
-                ? string.Format("ViGEm:   Steam Controller (Xinput)  [Serial #{0}]", s.VigemSerial)
-                : "ViGEm:   Unplugged (Yielded to Steam)";
+                ? string.Format("ViGEm:   Steam Controller (Xinput) (Slot #{0})", s.VigemSerial)
+                : (s.SteamYielded ? "ViGEm:   Unplugged (Yielded to Steam)" : "ViGEm:   Unplugged (Controller Sleeping)");
 
             _lblSteam.Text = s.SteamYielded
                 ? "Steam:   RUNNING — YIELDED TO STEAM"
@@ -3079,13 +3534,16 @@ namespace SCXInputBridge
         private readonly NotifyIcon _tray;
         private readonly ToolStripMenuItem _miStatus;
         private readonly ToolStripMenuItem _miDesktop, _miGamepad;
-        private readonly ToolStripMenuItem _miTrackball, _miHaptics, _miSteam;
+        private readonly ToolStripMenuItem _miTrackball, _miHaptics, _miSteam, _miToasts;
         private readonly ToolStripMenuItem _miFricLow, _miFricMed, _miFricHigh;
         private readonly ToolStripMenuItem _miSensLow, _miSensMed, _miSensHigh;
         private readonly ToolStripMenuItem _miScrCirc, _miScrVert;
+        private readonly ToolStripMenuItem[] _miSwitches;
         private readonly StatsForm _statsForm;
         private readonly HardwareTesterForm _testerForm;
+        private readonly ModeToastForm _toastForm;
         private readonly System.Windows.Forms.Timer _iconTimer;
+        private int _tickCount = 0;
         private string _lastIconKey = "";
         private Icon _currentIcon = null;
 
@@ -3094,14 +3552,29 @@ namespace SCXInputBridge
             _engine = engine;
             _testerForm = new HardwareTesterForm(engine);
             _statsForm = new StatsForm(engine, ShowTester);
+            _toastForm = new ModeToastForm();
 
             ContextMenuStrip menu = new ContextMenuStrip();
             _miStatus = new ToolStripMenuItem("Steam Controller (Xinput): Starting...") { Enabled = false };
 
-            _miDesktop = new ToolStripMenuItem("Standalone: Desktop Mode (Steam Default) [Hold ☰]");
-            _miGamepad = new ToolStripMenuItem("Standalone: Gamepad Mode (Xbox 360 Only) [Hold ☰]");
-            _miDesktop.Click += (s, e) => { _engine.Settings.SetStandaloneDesktop(true); UpdateTray(); };
-            _miGamepad.Click += (s, e) => { _engine.Settings.SetStandaloneDesktop(false); UpdateTray(); };
+            _miDesktop = new ToolStripMenuItem("Standalone: Desktop Mode (Steam Default)");
+            _miGamepad = new ToolStripMenuItem("Standalone: Gamepad Mode (Xbox 360 Only)");
+            _miDesktop.Click += (s, e) => { _engine.SetStandaloneMode(true, true); UpdateTray(); };
+            _miGamepad.Click += (s, e) => { _engine.SetStandaloneMode(false, true); UpdateTray(); };
+
+            ToolStripMenuItem subSwitch = new ToolStripMenuItem("Desktop Switch Trigger");
+            _miSwitches = new ToolStripMenuItem[SwitchMeta.All.Length];
+            for (int i = 0; i < SwitchMeta.All.Length; i++)
+            {
+                DesktopSwitchBinding b = SwitchMeta.All[i];
+                ToolStripMenuItem mi = new ToolStripMenuItem(SwitchMeta.Label(b));
+                mi.Click += (s, e) => { _engine.Settings.SetDesktopSwitch(b); UpdateTray(); };
+                _miSwitches[i] = mi;
+                subSwitch.DropDownItems.Add(mi);
+            }
+
+            _miToasts = new ToolStripMenuItem("Show Mode Toasts");
+            _miToasts.Click += (s, e) => { _engine.Settings.SetShowModeToasts(!_engine.Settings.ShowModeToasts); UpdateTray(); };
 
             ToolStripMenuItem subTrackpad = new ToolStripMenuItem("Trackpad Options");
             _miTrackball = new ToolStripMenuItem("Trackball Inertia");
@@ -3152,6 +3625,8 @@ namespace SCXInputBridge
                 new ToolStripSeparator(),
                 _miDesktop,
                 _miGamepad,
+                subSwitch,
+                _miToasts,
                 subTrackpad,
                 new ToolStripSeparator(),
                 _miSteam,
@@ -3170,8 +3645,19 @@ namespace SCXInputBridge
             };
             _tray.DoubleClick += (s, e) => ShowStats();
 
-            _iconTimer = new System.Windows.Forms.Timer { Interval = 600 };
-            _iconTimer.Tick += (s, e) => UpdateTray();
+            _iconTimer = new System.Windows.Forms.Timer { Interval = 120 };
+            _iconTimer.Tick += (s, e) =>
+            {
+                ToastMessage msg;
+                while (_engine.TryDequeueToast(out msg))
+                    _toastForm.ShowMessage(msg.Title, msg.Subtitle, msg.Accent);
+                _tickCount++;
+                if (_tickCount >= 4)
+                {
+                    _tickCount = 0;
+                    UpdateTray();
+                }
+            };
             _iconTimer.Start();
 
             UpdateTray();
@@ -3219,6 +3705,10 @@ namespace SCXInputBridge
             StatsSnapshot s = _engine.GetStats();
             _miDesktop.Checked = s.StandaloneDesktop;
             _miGamepad.Checked = !s.StandaloneDesktop;
+            _miToasts.Checked = _engine.Settings.ShowModeToasts;
+            DesktopSwitchBinding curSw = _engine.Settings.DesktopSwitch;
+            for (int i = 0; i < SwitchMeta.All.Length; i++)
+                _miSwitches[i].Checked = SwitchMeta.All[i] == curSw;
             _miSteam.Checked = _engine.Settings.YieldToSteam;
             _miTrackball.Checked = _engine.Settings.TrackballEnabled;
             _miHaptics.Checked = _engine.Settings.TrackpadHaptics;
@@ -3245,13 +3735,13 @@ namespace SCXInputBridge
             {
                 key = "gray";
                 color = Color.FromArgb(128, 138, 152);
-                status = "Searching for Triton controller...";
+                status = "Status: Controller Sleeping (XInput Off)";
             }
             else if (s.DesktopActiveNow)
             {
                 key = "purple";
                 color = Color.FromArgb(125, 95, 235);
-                status = string.Format("Desktop Mode (Hold ☰ = Gamepad) • {0} Hz", s.HidHz);
+                status = string.Format("Desktop Mode • {0} Hz", s.HidHz);
             }
             else if (s.AppFocused)
             {
@@ -3263,7 +3753,7 @@ namespace SCXInputBridge
             {
                 key = "green";
                 color = Color.FromArgb(52, 211, 118);
-                status = string.Format("Gamepad Mode (Hold ☰ = Desktop) • {0} Hz", s.HidHz);
+                status = string.Format("Controller Mode • {0} Hz", s.HidHz);
             }
 
             _miStatus.Text = status;
@@ -3287,6 +3777,7 @@ namespace SCXInputBridge
             _tray.Visible = false;
             _testerForm.Dispose();
             _statsForm.Dispose();
+            _toastForm.Dispose();
             if (_currentIcon != null) { _currentIcon.Dispose(); _currentIcon = null; }
             _tray.Dispose();
             ExitThread();
