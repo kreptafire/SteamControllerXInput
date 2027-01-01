@@ -690,6 +690,10 @@ namespace SCXInputBridge
         private readonly GCHandle _outPin;
         private readonly IntPtr _outPtr;
         private readonly byte[] _featBuf;
+        private static readonly object _pathCacheLock = new object();
+        private static readonly Dictionary<string, TritonSlotInfo> _pathCache = new Dictionary<string, TritonSlotInfo>(StringComparer.OrdinalIgnoreCase);
+
+        public bool IsReadOnly { get; private set; }
 
         public TritonHidDevice(TritonSlotInfo info)
         {
@@ -709,6 +713,7 @@ namespace SCXInputBridge
         public static TritonSlotInfo[] FindDevices()
         {
             var list = new List<TritonSlotInfo>();
+            var presentPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             Guid hidGuid;
             Native.HidD_GetHidGuid(out hidGuid);
             IntPtr devInfo = Native.SetupDiGetClassDevsW(
@@ -740,6 +745,21 @@ namespace SCXInputBridge
                         if (string.IsNullOrEmpty(path) || path.IndexOf("vid_28de", StringComparison.OrdinalIgnoreCase) < 0)
                             continue;
 
+                        presentPaths.Add(path);
+
+                        TritonSlotInfo cachedInfo;
+                        bool inCache;
+                        lock (_pathCacheLock)
+                        {
+                            inCache = _pathCache.TryGetValue(path, out cachedInfo);
+                        }
+                        if (inCache)
+                        {
+                            if (cachedInfo != null) list.Add(cachedInfo);
+                            continue;
+                        }
+
+                        TritonSlotInfo probed = null;
                         IntPtr h = Native.CreateFileW(
                             path, 0, Native.FILE_SHARE_READ | Native.FILE_SHARE_WRITE,
                             IntPtr.Zero, Native.OPEN_EXISTING, 0, IntPtr.Zero);
@@ -749,36 +769,47 @@ namespace SCXInputBridge
                         {
                             Native.HIDD_ATTRIBUTES attr = new Native.HIDD_ATTRIBUTES();
                             attr.Size = (uint)Marshal.SizeOf(typeof(Native.HIDD_ATTRIBUTES));
-                            if (!Native.HidD_GetAttributes(h, ref attr)) continue;
-                            if (attr.VendorID != Protocol.ValveVid || !Protocol.IsSupportedValvePid(attr.ProductID)) continue;
-
-                            IntPtr ppd;
-                            if (!Native.HidD_GetPreparsedData(h, out ppd)) continue;
-                            try
+                            if (Native.HidD_GetAttributes(h, ref attr) &&
+                                attr.VendorID == Protocol.ValveVid &&
+                                Protocol.IsSupportedValvePid(attr.ProductID))
                             {
-                                Native.HIDP_CAPS caps;
-                                if (Native.HidP_GetCaps(ppd, out caps) < 0) continue;
-                                if (caps.UsagePage == Protocol.UsagePage && caps.Usage == Protocol.Usage)
+                                IntPtr ppd;
+                                if (Native.HidD_GetPreparsedData(h, out ppd))
                                 {
-                                    list.Add(new TritonSlotInfo
+                                    try
                                     {
-                                        Path = path,
-                                        Pid = attr.ProductID,
-                                        InLen = caps.InputReportByteLength,
-                                        OutLen = caps.OutputReportByteLength,
-                                        FeatLen = caps.FeatureReportByteLength
-                                    });
+                                        Native.HIDP_CAPS caps;
+                                        if (Native.HidP_GetCaps(ppd, out caps) >= 0 &&
+                                            caps.UsagePage == Protocol.UsagePage &&
+                                            caps.Usage == Protocol.Usage)
+                                        {
+                                            probed = new TritonSlotInfo
+                                            {
+                                                Path = path,
+                                                Pid = attr.ProductID,
+                                                InLen = caps.InputReportByteLength,
+                                                OutLen = caps.OutputReportByteLength,
+                                                FeatLen = caps.FeatureReportByteLength
+                                            };
+                                        }
+                                    }
+                                    finally
+                                    {
+                                        Native.HidD_FreePreparsedData(ppd);
+                                    }
                                 }
-                            }
-                            finally
-                            {
-                                Native.HidD_FreePreparsedData(ppd);
                             }
                         }
                         finally
                         {
                             Native.CloseHandle(h);
                         }
+
+                        lock (_pathCacheLock)
+                        {
+                            _pathCache[path] = probed;
+                        }
+                        if (probed != null) list.Add(probed);
                     }
                     finally
                     {
@@ -790,14 +821,31 @@ namespace SCXInputBridge
             {
                 Native.SetupDiDestroyDeviceInfoList(devInfo);
             }
+
+            lock (_pathCacheLock)
+            {
+                List<string> stale = new List<string>();
+                foreach (KeyValuePair<string, TritonSlotInfo> kv in _pathCache)
+                {
+                    if (!presentPaths.Contains(kv.Key)) stale.Add(kv.Key);
+                }
+                for (int i = 0; i < stale.Count; i++) _pathCache.Remove(stale[i]);
+            }
+
             return list.ToArray();
         }
 
         public bool Open()
         {
+            return Open(false);
+        }
+
+        public bool Open(bool readOnly)
+        {
+            uint access = readOnly ? Native.GENERIC_READ : (Native.GENERIC_READ | Native.GENERIC_WRITE);
             IntPtr h = Native.CreateFileW(
                 Info.Path,
-                Native.GENERIC_READ | Native.GENERIC_WRITE,
+                access,
                 Native.FILE_SHARE_READ | Native.FILE_SHARE_WRITE,
                 IntPtr.Zero,
                 Native.OPEN_EXISTING,
@@ -805,9 +853,10 @@ namespace SCXInputBridge
                 IntPtr.Zero);
             if (h == Native.INVALID_HANDLE_VALUE || h == IntPtr.Zero)
                 return false;
+            IsReadOnly = readOnly;
             _handle = h;
             _readEv = Native.CreateEventW(IntPtr.Zero, true, false, IntPtr.Zero);
-            _writeEv = Native.CreateEventW(IntPtr.Zero, true, false, IntPtr.Zero);
+            _writeEv = readOnly ? IntPtr.Zero : Native.CreateEventW(IntPtr.Zero, true, false, IntPtr.Zero);
             return true;
         }
 
@@ -848,7 +897,7 @@ namespace SCXInputBridge
 
         public bool WriteOutput(byte[] payload, int length, uint timeoutMs)
         {
-            if (_handle == Native.INVALID_HANDLE_VALUE || _handle == IntPtr.Zero)
+            if (IsReadOnly || _handle == Native.INVALID_HANDLE_VALUE || _handle == IntPtr.Zero || _writeEv == IntPtr.Zero)
                 return false;
             Array.Clear(_outBuf, 0, _outBuf.Length);
             int n = Math.Min(length, _outBuf.Length);
@@ -887,7 +936,7 @@ namespace SCXInputBridge
 
         public bool SendMaintenance(bool enableImu)
         {
-            if (_handle == Native.INVALID_HANDLE_VALUE || _handle == IntPtr.Zero)
+            if (IsReadOnly || _handle == Native.INVALID_HANDLE_VALUE || _handle == IntPtr.Zero)
                 return false;
             Array.Clear(_featBuf, 0, _featBuf.Length);
             _featBuf[0] = 0x01;
@@ -2116,6 +2165,7 @@ namespace SCXInputBridge
 
         private volatile bool _steamRunning = false;
         private volatile bool _steamYielded = false;
+        private long _steamYieldGraceUntilMs = 0;
         private volatile bool _testIsolate = false;
         private volatile bool _externalX360Detected = false;
         private readonly RemoteTouchInjector _remoteTouch = new RemoteTouchInjector();
@@ -2191,6 +2241,19 @@ namespace SCXInputBridge
             {
                 _dsuServer.Start(() => GetDeviceSnapshots());
             }
+
+            // Check Steam state synchronously before starting HID manager so we never race GENERIC_WRITE at launch
+            bool initSteamUp = false;
+            try
+            {
+                Process[] initPs = Process.GetProcessesByName("steam");
+                initSteamUp = initPs != null && initPs.Length > 0;
+            }
+            catch { }
+            _steamRunning = initSteamUp;
+            _steamYielded = initSteamUp && Settings.YieldToSteam;
+            if (_steamYielded)
+                Interlocked.Exchange(ref _steamYieldGraceUntilMs, _sw.ElapsedMilliseconds + 600L);
 
             _watchThread = new Thread(WatcherLoop) { IsBackground = true, Name = "SC_Watcher" };
             _hidMgrThread = new Thread(HidManagerLoop) { IsBackground = true, Name = "SC_HidManager" };
@@ -2719,8 +2782,10 @@ namespace SCXInputBridge
             {
                 foreach (KeyValuePair<string, ControllerSession> kv in _sessions)
                 {
-                    if (kv.Value.Connected || kv.Value.Transport != DeviceTransport.RemoteUdp)
-                        snapList.Add(kv.Value);
+                    ControllerSession cs = kv.Value;
+                    if (!cs.Connected && cs.Transport == DeviceTransport.RemoteUdp) continue;
+                    if (!cs.Connected && cs.Transport == DeviceTransport.HidWireless && cs.LastPacketMs <= 0) continue;
+                    snapList.Add(cs);
                 }
             }
 
@@ -3031,10 +3096,7 @@ namespace SCXInputBridge
                 vdev.EnsureAttached();
                 vdev.PushReport64(report64);
 
-                ControllerProfile userProfA = ResolveActiveProfileForSession(sess);
-                ControllerProfile auxProfA = (userProfA != null && userProfA.UsesAuxJoystick())
-                    ? userProfA
-                    : ProfilePresets.GetDefaultSteamOpenAuxProfile(true);
+                ControllerProfile auxProfA = ProfilePresets.GetDefaultSteamOpenAuxProfile(true);
                 SteamInputUsageMask maskA = _steamProfileMonitor.GetMask(true);
                 TritonState auxStA = st;
                 if (maskA != null && maskA.Valid) maskA.FilterTritonState(ref auxStA);
@@ -3074,10 +3136,7 @@ namespace SCXInputBridge
                 sess.Desktop.ReleaseAll();
                 sess.ZeroPad(true);
                 bool isDeckLocal = (sess.Kind == ControllerKind.SteamDeck);
-                ControllerProfile userProfC = ResolveActiveProfileForSession(sess);
-                ControllerProfile auxProfC = (userProfC != null && userProfC.UsesAuxJoystick())
-                    ? userProfC
-                    : ProfilePresets.GetDefaultSteamOpenAuxProfile(isDeckLocal);
+                ControllerProfile auxProfC = ProfilePresets.GetDefaultSteamOpenAuxProfile(isDeckLocal);
                 SteamInputUsageMask maskC = _steamProfileMonitor.GetMask(isDeckLocal);
                 TritonState auxStC = st;
                 if (maskC != null && maskC.Valid) maskC.FilterTritonState(ref auxStC);
@@ -3317,49 +3376,196 @@ namespace SCXInputBridge
             }
         }
 
+        private bool HasConnectedWirelessController()
+        {
+            lock (_sessionsLock)
+            {
+                foreach (KeyValuePair<string, ControllerSession> kv in _sessions)
+                {
+                    if (kv.Value.Transport == DeviceTransport.HidWireless && kv.Value.Connected)
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        private static void CloseSlotHid(ControllerSession sess, ref TritonHidDevice dev)
+        {
+            if (dev != null)
+            {
+                lock (sess.HidOpLock)
+                {
+                    if (sess.HidDevice == dev) sess.HidDevice = null;
+                }
+                dev.Dispose();
+                dev = null;
+            }
+        }
+
         private void HidSlotLoop(HidSlotWorker worker, ControllerSession sess)
         {
-            TritonHidDevice dev = new TritonHidDevice(worker.Info);
-            if (!dev.Open())
-            {
-                dev.Dispose();
-                return;
-            }
-            lock (sess.HidOpLock) sess.HidDevice = dev;
+            TritonHidDevice dev = null;
             bool isTriton = sess.Kind == ControllerKind.SteamController;
+            bool isWirelessDongle = (sess.Transport == DeviceTransport.HidWireless || worker.Info.Pid == Protocol.PidProteus || worker.Info.Pid == 0x1142);
+            bool isDockedMgmtSlot = isWirelessDongle && (worker.Info.Path != null && worker.Info.Path.IndexOf("mi_06", StringComparison.OrdinalIgnoreCase) >= 0);
+            int probeJitterMs = (int)(Math.Abs(worker.DeviceId.GetHashCode()) % 700);
             long lastMaintMs = 0;
+            long lastProbeMs = -5000;
             bool prevYielded = _steamYielded;
 
             try
             {
-                if (isTriton && !_steamYielded)
-                {
-                    try { dev.SendMaintenance(true); } catch { }
-                    lastMaintMs = _sw.ElapsedMilliseconds;
-                }
-
                 while (_running && !worker.Stop)
                 {
                     long nowMs = _sw.ElapsedMilliseconds;
-                    if (isTriton && prevYielded && !_steamYielded)
-                    {
-                        try { dev.SendMaintenance(true); } catch { }
-                        lastMaintMs = nowMs;
-                    }
-                    prevYielded = _steamYielded;
+                    bool yielded = _steamYielded;
 
-                    if (isTriton && !_steamYielded && (nowMs - lastMaintMs) >= MaintIntervalMs)
+                    // Give Steam exclusive zero-handle access during initial launch handshake
+                    if (yielded && nowMs < Interlocked.Read(ref _steamYieldGraceUntilMs))
                     {
-                        try { dev.SendMaintenance(true); } catch { }
-                        lastMaintMs = nowMs;
-                    }
-
-                    byte[] buf;
-                    int n = dev.ReadPacket(100, out buf);
-                    if (n < 0)
-                        break; // device removed
-                    if (n == 0 || buf == null)
+                        CloseSlotHid(sess, ref dev);
+                        prevYielded = yielded;
+                        Thread.Sleep(100);
                         continue;
+                    }
+
+                    // Switch handle access mode immediately on Steam yield transitions
+                    if (yielded && dev != null && !dev.IsReadOnly)
+                        CloseSlotHid(sess, ref dev);
+                    else if (!yielded && dev != null && dev.IsReadOnly)
+                        CloseSlotHid(sess, ref dev);
+
+                    byte[] buf = null;
+                    int n = 0;
+                    bool slotConnNow;
+                    lock (sess.StateLock) slotConnNow = sess.Connected;
+
+                    if (yielded)
+                    {
+                        prevYielded = yielded;
+                        if (isWirelessDongle)
+                        {
+                            if (!slotConnNow)
+                            {
+                                CloseSlotHid(sess, ref dev);
+                                if (isDockedMgmtSlot && HasConnectedWirelessController())
+                                {
+                                    Thread.Sleep(400);
+                                    continue;
+                                }
+                                if ((nowMs - lastProbeMs) < (2000 + probeJitterMs))
+                                {
+                                    Thread.Sleep(150);
+                                    continue;
+                                }
+                                lastProbeMs = nowMs;
+
+                                TritonHidDevice probe = new TritonHidDevice(worker.Info);
+                                if (!probe.Open(true))
+                                {
+                                    probe.Dispose();
+                                    Thread.Sleep(200);
+                                    continue;
+                                }
+                                int pn = probe.ReadPacket(20, out buf);
+                                if (pn <= 0)
+                                {
+                                    probe.Dispose();
+                                    continue;
+                                }
+                                dev = probe;
+                                lock (sess.HidOpLock) sess.HidDevice = dev;
+                                n = pn;
+                            }
+                            else
+                            {
+                                if (dev == null)
+                                {
+                                    dev = new TritonHidDevice(worker.Info);
+                                    if (!dev.Open(true))
+                                    {
+                                        dev.Dispose();
+                                        dev = null;
+                                        Thread.Sleep(200);
+                                        continue;
+                                    }
+                                    lock (sess.HidOpLock) sess.HidDevice = dev;
+                                }
+                                n = dev.ReadPacket(100, out buf);
+                                if (n < 0)
+                                {
+                                    CloseSlotHid(sess, ref dev);
+                                    Thread.Sleep(200);
+                                    continue;
+                                }
+                                if (n == 0 || buf == null)
+                                    continue;
+                            }
+                        }
+                        else
+                        {
+                            if (dev == null)
+                            {
+                                dev = new TritonHidDevice(worker.Info);
+                                if (!dev.Open(true))
+                                {
+                                    dev.Dispose();
+                                    dev = null;
+                                    Thread.Sleep(250);
+                                    continue;
+                                }
+                                lock (sess.HidOpLock) sess.HidDevice = dev;
+                            }
+                            n = dev.ReadPacket(100, out buf);
+                            if (n < 0)
+                                break;
+                            if (n == 0 || buf == null)
+                                continue;
+                        }
+                    }
+                    else
+                    {
+                        // Standalone mode (Steam closed): full read/write for haptics + IMU maintenance
+                        if (dev == null)
+                        {
+                            dev = new TritonHidDevice(worker.Info);
+                            if (!dev.Open(false))
+                            {
+                                dev.Dispose();
+                                dev = null;
+                                Thread.Sleep(250);
+                                continue;
+                            }
+                            lock (sess.HidOpLock) sess.HidDevice = dev;
+                            if (isTriton && !isWirelessDongle)
+                            {
+                                try { dev.SendMaintenance(true); } catch { }
+                                lastMaintMs = nowMs;
+                            }
+                        }
+
+                        if (isTriton && (!isWirelessDongle || slotConnNow))
+                        {
+                            if ((prevYielded && !yielded) || (nowMs - lastMaintMs) >= MaintIntervalMs)
+                            {
+                                try { dev.SendMaintenance(true); } catch { }
+                                lastMaintMs = nowMs;
+                            }
+                        }
+                        prevYielded = yielded;
+
+                        n = dev.ReadPacket(100, out buf);
+                        if (n < 0)
+                            break; // device removed
+                        if (n == 0 || buf == null)
+                            continue;
+
+                        if (isTriton && isWirelessDongle && !slotConnNow)
+                        {
+                            try { dev.SendMaintenance(true); } catch { }
+                            lastMaintMs = _sw.ElapsedMilliseconds;
+                        }
+                    }
 
                     long readTicks = Stopwatch.GetTimestamp();
                     nowMs = _sw.ElapsedMilliseconds;
@@ -3379,8 +3585,7 @@ namespace SCXInputBridge
             }
             finally
             {
-                lock (sess.HidOpLock) { sess.HidDevice = null; }
-                dev.Dispose();
+                CloseSlotHid(sess, ref dev);
                 sess.Runtime.ReleaseAll();
                 sess.Desktop.ReleaseAll();
                 sess.ZeroPad(true);
@@ -3781,6 +3986,8 @@ namespace SCXInputBridge
                 catch { }
                 _steamRunning = steamUp;
                 bool yieldNow = steamUp && Settings.YieldToSteam;
+                if (yieldNow && !prevYielded)
+                    Interlocked.Exchange(ref _steamYieldGraceUntilMs, nowMs + 1200L);
                 _steamYielded = yieldNow;
 
                 // External virtual Xbox 360 detection (Sunshine / Apollo / Parsec / Steam Remote Play)

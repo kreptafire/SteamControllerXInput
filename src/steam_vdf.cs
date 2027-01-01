@@ -916,14 +916,18 @@ namespace SCXInputBridge
                 MapSwitch(set, inputs, "start", ControlSlot.View, presetNames, res);
                 MapSwitch(set, inputs, "button_menu", ControlSlot.Menu, presetNames, res);
                 MapSwitch(set, inputs, "select", ControlSlot.Menu, presetNames, res);
-                MapSwitch(set, inputs, "left_grip", ControlSlot.L4, presetNames, res);
-                MapSwitch(set, inputs, "button_back_left", ControlSlot.L4, presetNames, res);
-                MapSwitch(set, inputs, "button_back_left_upper", ControlSlot.L5, presetNames, res);
-                MapSwitch(set, inputs, "left_grip_upper", ControlSlot.L5, presetNames, res);
-                MapSwitch(set, inputs, "right_grip", ControlSlot.R4, presetNames, res);
-                MapSwitch(set, inputs, "button_back_right", ControlSlot.R4, presetNames, res);
-                MapSwitch(set, inputs, "button_back_right_upper", ControlSlot.R5, presetNames, res);
-                MapSwitch(set, inputs, "right_grip_upper", ControlSlot.R5, presetNames, res);
+                MapSwitch(set, inputs, "button_back_left_upper", ControlSlot.L4, presetNames, res);
+                MapSwitch(set, inputs, "left_grip_upper", ControlSlot.L4, presetNames, res);
+                MapSwitch(set, inputs, "button_back_right_upper", ControlSlot.R4, presetNames, res);
+                MapSwitch(set, inputs, "right_grip_upper", ControlSlot.R4, presetNames, res);
+                MapSwitch(set, inputs, "left_grip", ControlSlot.L5, presetNames, res);
+                MapSwitch(set, inputs, "button_back_left", ControlSlot.L5, presetNames, res);
+                MapSwitch(set, inputs, "button_back_left_lower", ControlSlot.L5, presetNames, res);
+                MapSwitch(set, inputs, "left_grip_lower", ControlSlot.L5, presetNames, res);
+                MapSwitch(set, inputs, "right_grip", ControlSlot.R5, presetNames, res);
+                MapSwitch(set, inputs, "button_back_right", ControlSlot.R5, presetNames, res);
+                MapSwitch(set, inputs, "button_back_right_lower", ControlSlot.R5, presetNames, res);
+                MapSwitch(set, inputs, "right_grip_lower", ControlSlot.R5, presetNames, res);
                 MapSwitch(set, inputs, "button_steam", ControlSlot.Steam, presetNames, res);
                 MapSwitch(set, inputs, "button_qam", ControlSlot.Qam, presetNames, res);
                 return;
@@ -1168,6 +1172,17 @@ namespace SCXInputBridge
         private DateTime _neptuneWriteUtc = DateTime.MinValue;
         private SteamInputUsageMask _neptuneMask;
 
+        // Cached controller_ui.txt state (authoritative active VDF path per controller slot)
+        private static readonly object _uiLogLock = new object();
+        private static string _uiLogPathCache = "";
+        private static long _uiLogLenCache = -1;
+        private static long _uiLogWriteTicksCache = -1;
+        private static readonly bool[] _uiConnected = new bool[16];
+        private static readonly bool[] _uiHasType = new bool[16];
+        private static readonly bool[] _uiIsNeptune = new bool[16];
+        private static readonly long[] _uiLastOrder = new long[16];
+        private static readonly Dictionary<string, string> _uiPathBySlotApp = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
         public SteamInputUsageMask GetMask(bool isSteamDeck)
         {
             lock (_lock)
@@ -1334,12 +1349,186 @@ namespace SCXInputBridge
             return sb.ToString();
         }
 
+        private static string TryResolveFromControllerUiLog(string steamRoot, string appKey, bool isNeptune)
+        {
+            if (string.IsNullOrEmpty(steamRoot)) return "";
+            string logPath = Path.Combine(steamRoot, @"logs\controller_ui.txt");
+            if (!File.Exists(logPath)) return "";
+
+            lock (_uiLogLock)
+            {
+                try
+                {
+                    FileInfo fi = new FileInfo(logPath);
+                    long len = fi.Length;
+                    long ticks = fi.LastWriteTimeUtc.Ticks;
+                    if (!string.Equals(logPath, _uiLogPathCache, StringComparison.OrdinalIgnoreCase) ||
+                        len != _uiLogLenCache || ticks != _uiLogWriteTicksCache)
+                    {
+                        _uiLogPathCache = logPath;
+                        _uiLogLenCache = len;
+                        _uiLogWriteTicksCache = ticks;
+                        Array.Clear(_uiConnected, 0, _uiConnected.Length);
+                        Array.Clear(_uiHasType, 0, _uiHasType.Length);
+                        Array.Clear(_uiIsNeptune, 0, _uiIsNeptune.Length);
+                        Array.Clear(_uiLastOrder, 0, _uiLastOrder.Length);
+                        _uiPathBySlotApp.Clear();
+
+                        byte[] raw;
+                        using (FileStream fs = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                        {
+                            long start = Math.Max(0L, fs.Length - 32768L);
+                            fs.Seek(start, SeekOrigin.Begin);
+                            int toRead = (int)(fs.Length - start);
+                            raw = new byte[toRead];
+                            int off = 0;
+                            while (off < toRead)
+                            {
+                                int n = fs.Read(raw, off, toRead - off);
+                                if (n <= 0) break;
+                                off += n;
+                            }
+                            if (off < toRead)
+                            {
+                                byte[] shrunk = new byte[off];
+                                Buffer.BlockCopy(raw, 0, shrunk, 0, off);
+                                raw = shrunk;
+                            }
+                        }
+
+                        string text = Encoding.UTF8.GetString(raw);
+                        string[] lines = text.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                        int pendingAttrIdx = -1;
+                        long seq = 0;
+
+                        for (int i = 0; i < lines.Length; i++)
+                        {
+                            string line = lines[i];
+                            string trimmed = line.Trim();
+
+                            if (pendingAttrIdx >= 0 && trimmed.StartsWith("ProductID:", StringComparison.OrdinalIgnoreCase))
+                            {
+                                string pidStr = trimmed.Substring("ProductID:".Length).Trim();
+                                int pid;
+                                if (int.TryParse(pidStr, out pid) && pendingAttrIdx < _uiHasType.Length)
+                                {
+                                    _uiHasType[pendingAttrIdx] = true;
+                                    _uiIsNeptune[pendingAttrIdx] = (pid == 4613);
+                                }
+                                pendingAttrIdx = -1;
+                                continue;
+                            }
+
+                            int attrPos = line.IndexOf("!! Controller ", StringComparison.OrdinalIgnoreCase);
+                            if (attrPos >= 0)
+                            {
+                                int after = attrPos + "!! Controller ".Length;
+                                int sp = line.IndexOf(" attributes", after, StringComparison.OrdinalIgnoreCase);
+                                if (sp > after)
+                                {
+                                    int idx;
+                                    if (int.TryParse(line.Substring(after, sp - after).Trim(), out idx) && idx >= 0 && idx < 16)
+                                        pendingAttrIdx = idx;
+                                }
+                                continue;
+                            }
+
+                            int lcPos = line.IndexOf("Loaded Config for ", StringComparison.OrdinalIgnoreCase);
+                            if (lcPos >= 0)
+                            {
+                                int appPos = line.IndexOf(" for App ID ", lcPos, StringComparison.OrdinalIgnoreCase);
+                                int ctrlPos = (appPos >= 0) ? line.IndexOf(", Controller ", appPos, StringComparison.OrdinalIgnoreCase) : -1;
+                                int colonPos = (ctrlPos >= 0) ? line.IndexOf(": ", ctrlPos, StringComparison.Ordinal) : -1;
+                                if (appPos >= 0 && ctrlPos > appPos && colonPos > ctrlPos)
+                                {
+                                    string appId = line.Substring(appPos + " for App ID ".Length, ctrlPos - (appPos + " for App ID ".Length)).Trim();
+                                    string idxStr = line.Substring(ctrlPos + ", Controller ".Length, colonPos - (ctrlPos + ", Controller ".Length)).Trim();
+                                    int idx;
+                                    if (int.TryParse(idxStr, out idx) && idx >= 0 && idx < 16)
+                                    {
+                                        string normPath = line.Substring(colonPos + 2).Trim().Replace('/', '\\');
+                                        if (!normPath.EndsWith("\\empty.vdf", StringComparison.OrdinalIgnoreCase) &&
+                                            !string.Equals(normPath, "empty.vdf", StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            _uiConnected[idx] = true;
+                                            _uiPathBySlotApp[idx.ToString() + "|" + appId.ToLowerInvariant()] = normPath;
+                                            _uiLastOrder[idx] = ++seq;
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+
+                            int connPos = line.IndexOf("] Controller ", StringComparison.OrdinalIgnoreCase);
+                            if (connPos >= 0)
+                            {
+                                int after = connPos + "] Controller ".Length;
+                                int discPos = line.IndexOf(" disconnected", after, StringComparison.OrdinalIgnoreCase);
+                                if (discPos > after)
+                                {
+                                    int idx;
+                                    if (int.TryParse(line.Substring(after, discPos - after).Trim(), out idx) && idx >= 0 && idx < 16)
+                                    {
+                                        _uiConnected[idx] = false;
+                                        _uiLastOrder[idx] = 0;
+                                        string prefix = idx.ToString() + "|";
+                                        List<string> rm = new List<string>();
+                                        foreach (KeyValuePair<string, string> kv in _uiPathBySlotApp)
+                                            if (kv.Key.StartsWith(prefix, StringComparison.Ordinal)) rm.Add(kv.Key);
+                                        for (int r = 0; r < rm.Count; r++) _uiPathBySlotApp.Remove(rm[r]);
+                                    }
+                                    continue;
+                                }
+                                int cPos = line.IndexOf(" connected", after, StringComparison.OrdinalIgnoreCase);
+                                if (cPos > after)
+                                {
+                                    int idx;
+                                    if (int.TryParse(line.Substring(after, cPos - after).Trim(), out idx) && idx >= 0 && idx < 16)
+                                        _uiConnected[idx] = true;
+                                }
+                            }
+                        }
+                    }
+
+                    // Select highest-order connected slot matching controller family
+                    string appLower = (appKey ?? "413080").ToLowerInvariant();
+                    string bestPath = "";
+                    long bestOrder = -1;
+                    for (int idx = 0; idx < 16; idx++)
+                    {
+                        if (!_uiConnected[idx]) continue;
+                        if (_uiHasType[idx] && _uiIsNeptune[idx] != isNeptune) continue;
+                        if (_uiLastOrder[idx] <= bestOrder) continue;
+
+                        string cand;
+                        if (_uiPathBySlotApp.TryGetValue(idx.ToString() + "|" + appLower, out cand) && File.Exists(cand))
+                        {
+                            bestPath = cand;
+                            bestOrder = _uiLastOrder[idx];
+                        }
+                        else if (appLower == "413080" && _uiPathBySlotApp.TryGetValue(idx.ToString() + "|413080", out cand) && File.Exists(cand))
+                        {
+                            bestPath = cand;
+                            bestOrder = _uiLastOrder[idx];
+                        }
+                    }
+                    return bestPath;
+                }
+                catch { }
+            }
+            return "";
+        }
+
         private static string ResolveProfilePath(string steamRoot, string appKey, bool isNeptune)
         {
+            // 1. Authoritative: exact path Steam reported loading in logs\controller_ui.txt
+            string fromLog = TryResolveFromControllerUiLog(steamRoot, appKey, isNeptune);
+            if (!string.IsNullOrEmpty(fromLog) && File.Exists(fromLog))
+                return fromLog;
+
+            // 2. Same-family Steam Controller Configs (never cross-fall back Triton <-> Neptune!)
             string ctrlFile = isNeptune ? "controller_neptune.vdf" : "controller_triton.vdf";
             string cfgSetFile = isNeptune ? "configset_controller_neptune.vdf" : "configset_controller_triton.vdf";
-            string altCtrlFile = isNeptune ? "controller_triton.vdf" : "controller_neptune.vdf";
-            string altCfgSetFile = isNeptune ? "configset_controller_triton.vdf" : "configset_controller_neptune.vdf";
 
             string cfgRoot = Path.Combine(steamRoot, @"steamapps\common\Steam Controller Configs");
             if (Directory.Exists(cfgRoot))
@@ -1352,24 +1541,45 @@ namespace SCXInputBridge
                         string cdir = Path.Combine(userDirs[i], "config");
                         if (!Directory.Exists(cdir)) continue;
 
+                        // Per-serial configset_*.vdf (excluding configset_controller_*.vdf)
+                        string[] serialSets = Directory.GetFiles(cdir, "configset_*.vdf");
+                        for (int s = 0; s < serialSets.Length; s++)
+                        {
+                            string fn = Path.GetFileName(serialSets[s]);
+                            if (fn.StartsWith("configset_controller_", StringComparison.OrdinalIgnoreCase)) continue;
+                            string fromSerial = ResolveFromConfigSet(steamRoot, cdir, serialSets[s], appKey, ctrlFile);
+                            if (!string.IsNullOrEmpty(fromSerial) && File.Exists(fromSerial)) return fromSerial;
+                        }
+
                         string direct = Path.Combine(Path.Combine(cdir, appKey), ctrlFile);
                         if (File.Exists(direct)) return direct;
 
                         string fromSet = ResolveFromConfigSet(steamRoot, cdir, Path.Combine(cdir, cfgSetFile), appKey, ctrlFile);
                         if (!string.IsNullOrEmpty(fromSet) && File.Exists(fromSet)) return fromSet;
-
-                        string altDirect = Path.Combine(Path.Combine(cdir, appKey), altCtrlFile);
-                        if (File.Exists(altDirect)) return altDirect;
-
-                        string fromAltSet = ResolveFromConfigSet(steamRoot, cdir, Path.Combine(cdir, altCfgSetFile), appKey, altCtrlFile);
-                        if (!string.IsNullOrEmpty(fromAltSet) && File.Exists(fromAltSet)) return fromAltSet;
                     }
                 }
                 catch { }
             }
 
-            return SteamDiscovery.FindSteamDesktopConfigPath(
-                isNeptune ? ControllerTypes.TypeSteamDeck : ControllerTypes.TypeSteamController);
+            // 3. Same-family controller_base fallback
+            if (isNeptune)
+            {
+                string n1 = Path.Combine(steamRoot, @"controller_base\desktop_neptune.vdf");
+                if (File.Exists(n1)) return n1;
+                string n2 = Path.Combine(steamRoot, @"controller_base\steamdesktop.vdf");
+                if (File.Exists(n2)) return n2;
+            }
+            else
+            {
+                string t1 = Path.Combine(steamRoot, @"controller_base\desktop_triton.vdf");
+                if (File.Exists(t1)) return t1;
+                string t2 = Path.Combine(steamRoot, @"controller_base\steamdesktop.vdf");
+                if (File.Exists(t2)) return t2;
+                string t3 = Path.Combine(steamRoot, @"controller_base\desktop_steamcontroller_gordon.vdf");
+                if (File.Exists(t3)) return t3;
+            }
+
+            return "";
         }
 
         private static string ResolveFromConfigSet(string steamRoot, string configDir, string cfgSetPath, string appKey, string ctrlFile)
@@ -1427,6 +1637,13 @@ namespace SCXInputBridge
                 if (cm == null) return mask;
 
                 string title = cm.GetString("title", Path.GetFileNameWithoutExtension(path));
+                if (!string.IsNullOrEmpty(title) && title.StartsWith("#", StringComparison.Ordinal))
+                {
+                    if (string.Equals(title, "#SettingsControllerCfg_ConfigDesktop", StringComparison.OrdinalIgnoreCase))
+                        title = "Steam Desktop Default";
+                    else
+                        title = Path.GetFileName(path);
+                }
                 mask.ActiveProfileSummary = "Steam: " + title + " (App " + appKey + ")";
                 mask.Valid = true;
 
@@ -1461,15 +1678,27 @@ namespace SCXInputBridge
                             VdfNode ch = gsb.Children[i];
                             if (ch.IsBlock || string.IsNullOrEmpty(ch.Value)) continue;
                             string[] parts = ch.Value.Trim().Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
-                            if (parts.Length < 2) continue;
+                            if (parts.Length < 1) continue;
                             string source = parts[0].ToLowerInvariant();
-                            string state = parts[1].ToLowerInvariant();
+                            string state = (parts.Length >= 2) ? parts[1].ToLowerInvariant() : "active";
                             if (state != "active") continue;
 
                             VdfNode grp;
                             if (!groups.TryGetValue(ch.Key, out grp)) continue;
                             if (source == "switch") sawSwitch = true;
                             ApplyGroupToMask(mask, source, grp);
+                        }
+                    }
+
+                    // VDF v2 (e.g. controller_base\steamdesktop.vdf) stores switch bindings directly on preset
+                    VdfNode swBlock = activePreset.Get("switch_bindings");
+                    if (swBlock != null)
+                    {
+                        VdfNode swBinds = swBlock.Get("bindings");
+                        if (swBinds != null)
+                        {
+                            sawSwitch = true;
+                            ApplySwitchBindingsNode(mask, swBinds);
                         }
                     }
                 }
@@ -1489,7 +1718,9 @@ namespace SCXInputBridge
 
         private static bool HasActiveBindings(VdfNode inputNode)
         {
-            if (inputNode == null || !inputNode.IsBlock) return false;
+            if (inputNode == null) return false;
+            if (!inputNode.IsBlock)
+                return !string.IsNullOrEmpty(inputNode.Value) && inputNode.Value.Trim().Length > 0;
             VdfNode acts = inputNode.Get("activators");
             if (acts == null || acts.Children == null) return false;
             for (int i = 0; i < acts.Children.Count; i++)
@@ -1524,29 +1755,41 @@ namespace SCXInputBridge
             if (HasActiveBindings(inputs.Get(key))) mask.ClaimedButtons |= flag;
         }
 
+        private static void ApplySwitchBindingsNode(SteamInputUsageMask mask, VdfNode inputs)
+        {
+            if (inputs == null) return;
+            CheckBtn(mask, inputs, "button_escape", Protocol.BtnView);
+            CheckBtn(mask, inputs, "button_menu", Protocol.BtnMenu);
+            CheckBtn(mask, inputs, "left_bumper", Protocol.BtnL1);
+            CheckBtn(mask, inputs, "right_bumper", Protocol.BtnR1);
+            CheckBtn(mask, inputs, "button_back_left_upper", Protocol.BtnL4);
+            CheckBtn(mask, inputs, "left_grip_upper", Protocol.BtnL4);
+            CheckBtn(mask, inputs, "button_back_right_upper", Protocol.BtnR4);
+            CheckBtn(mask, inputs, "right_grip_upper", Protocol.BtnR4);
+            CheckBtn(mask, inputs, "button_back_left", Protocol.BtnL5);
+            CheckBtn(mask, inputs, "left_grip", Protocol.BtnL5);
+            CheckBtn(mask, inputs, "button_back_left_lower", Protocol.BtnL5);
+            CheckBtn(mask, inputs, "left_grip_lower", Protocol.BtnL5);
+            CheckBtn(mask, inputs, "button_back_right", Protocol.BtnR5);
+            CheckBtn(mask, inputs, "right_grip", Protocol.BtnR5);
+            CheckBtn(mask, inputs, "button_back_right_lower", Protocol.BtnR5);
+            CheckBtn(mask, inputs, "right_grip_lower", Protocol.BtnR5);
+            CheckBtn(mask, inputs, "button_capture", Protocol.BtnQam);
+            CheckBtn(mask, inputs, "left_stick_click", Protocol.BtnL3);
+            CheckBtn(mask, inputs, "right_stick_click", Protocol.BtnR3);
+        }
+
         private static void ApplyGroupToMask(SteamInputUsageMask mask, string source, VdfNode grp)
         {
             string mode = grp.GetString("mode", "").ToLowerInvariant();
             if (mode == "disabled" || mode == "none") return;
 
-            VdfNode inputs = grp.Get("inputs");
+            VdfNode inputs = grp.Get("inputs") ?? grp.Get("bindings");
             VdfNode settings = grp.Get("settings");
 
             if (source == "switch")
             {
-                CheckBtn(mask, inputs, "button_escape", Protocol.BtnView);
-                CheckBtn(mask, inputs, "button_menu", Protocol.BtnMenu);
-                CheckBtn(mask, inputs, "left_bumper", Protocol.BtnL1);
-                CheckBtn(mask, inputs, "right_bumper", Protocol.BtnR1);
-                CheckBtn(mask, inputs, "button_back_left", Protocol.BtnL4);
-                CheckBtn(mask, inputs, "button_back_right", Protocol.BtnR4);
-                CheckBtn(mask, inputs, "button_back_left_upper", Protocol.BtnL4);
-                CheckBtn(mask, inputs, "button_back_right_upper", Protocol.BtnR4);
-                CheckBtn(mask, inputs, "button_back_left_lower", Protocol.BtnL5);
-                CheckBtn(mask, inputs, "button_back_right_lower", Protocol.BtnR5);
-                CheckBtn(mask, inputs, "button_capture", Protocol.BtnQam);
-                CheckBtn(mask, inputs, "left_stick_click", Protocol.BtnL3);
-                CheckBtn(mask, inputs, "right_stick_click", Protocol.BtnR3);
+                ApplySwitchBindingsNode(mask, inputs);
             }
             else if (source == "button_diamond")
             {
