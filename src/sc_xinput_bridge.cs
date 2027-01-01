@@ -2069,6 +2069,7 @@ namespace SCXInputBridge
         private readonly object _toastLock = new object();
         private readonly Queue<ToastMessage> _toasts = new Queue<ToastMessage>();
 
+        public readonly DeckPairingManager DeckPairing = new DeckPairingManager();
         private readonly ConsumerBus _primaryBus = new ConsumerBus(Protocol.Port);
         private readonly ConsumerBus _deckBus = new ConsumerBus(Protocol.DeckGremlinPort);
 
@@ -3178,12 +3179,12 @@ namespace SCXInputBridge
                         ControllerSession sess = GetSessionById("deck_" + devId.ToString("x8"));
                         bool vigemPlugged = sess != null && sess.Pad.IsPluggedIn;
                         byte vigemSerial = sess != null ? (byte)sess.Pad.Serial : (byte)0;
-                        byte replyFlags = 0;
-                        if (!string.IsNullOrEmpty(Settings.RemoteDeckPin)) replyFlags |= 0x01;
+                        byte replyFlags = DeckPairingManager.ReplyFlagPinRequired;
+                        if (DeckPairing.IsPaired(devId)) replyFlags |= DeckPairingManager.ReplyFlagIsPaired;
                         bool extSup = (sess != null && sess.VigemSuppressedByExternal) ||
                                       Settings.RemoteDeckViGEmMode == RemoteViGEmMode.Never ||
                                       (Settings.RemoteDeckViGEmMode == RemoteViGEmMode.Auto && _externalX360Detected);
-                        if (extSup) replyFlags |= 0x02;
+                        if (extSup) replyFlags |= DeckPairingManager.ReplyFlagExternalX360Suppressed;
 
                         byte[] reply = new byte[44];
                         Buffer.BlockCopy(BitConverter.GetBytes(Protocol.MagicDeckDiscoverReply), 0, reply, 0, 4);
@@ -3191,21 +3192,63 @@ namespace SCXInputBridge
                         reply[8] = vigemPlugged ? (byte)1 : (byte)0;
                         reply[9] = vigemSerial;
                         reply[10] = replyFlags;
-                        reply[11] = 1; // protocol_ver = 1
+                        reply[11] = 2; // protocol_ver = 2 (PIN pairing + HMAC)
                         byte[] hostBytes = Encoding.UTF8.GetBytes(Environment.MachineName ?? "PC");
                         Buffer.BlockCopy(hostBytes, 0, reply, 12, Math.Min(32, hostBytes.Length));
                         lock (_remoteSendLock) { _remoteDeckUdp.Send(reply, reply.Length, remote); }
                     }
+                    else if (magic == DeckPairingManager.MagicPairReq && data.Length >= 312)
+                    {
+                        bool isNew;
+                        string deckName;
+                        if (DeckPairing.HandlePairRequest(data, data.Length, remote, out isNew, out deckName) && isNew)
+                        {
+                            EnqueueToast(
+                                "Steam Deck Pairing Request",
+                                deckName + " (" + remote.Address.ToString() + ") — Right-click tray → Enter PIN...",
+                                Color.FromArgb(26, 159, 255));
+                        }
+                    }
+                    else if (magic == DeckPairingManager.MagicPairConfirm && data.Length >= 52)
+                    {
+                        PairedDeckInfo paired;
+                        if (DeckPairing.HandlePairConfirm(data, data.Length, remote, out paired))
+                        {
+                            lock (_sessionsLock) { _knownDeckNames[paired.DeviceId] = paired.DeviceName; }
+                            byte[] ack = new byte[44];
+                            Buffer.BlockCopy(BitConverter.GetBytes(Protocol.MagicDeckDiscoverReply), 0, ack, 0, 4);
+                            Buffer.BlockCopy(BitConverter.GetBytes((uint)0), 0, ack, 4, 4);
+                            ack[8] = 0;
+                            ack[9] = 0;
+                            ack[10] = DeckPairingManager.ReplyFlagPinRequired | DeckPairingManager.ReplyFlagIsPaired;
+                            ack[11] = 2;
+                            byte[] hostBytes = Encoding.UTF8.GetBytes(Environment.MachineName ?? "PC");
+                            Buffer.BlockCopy(hostBytes, 0, ack, 12, Math.Min(32, hostBytes.Length));
+                            lock (_remoteSendLock) { _remoteDeckUdp.Send(ack, ack.Length, remote); }
+                            EnqueueToast(
+                                "Paired with " + paired.DeviceName,
+                                "Authenticated remote connection active (" + remote.Address.ToString() + ")",
+                                Color.FromArgb(52, 211, 118));
+                        }
+                    }
+                    else if (magic == DeckPairingManager.MagicPairReject && data.Length >= 24)
+                    {
+                        DeckPairing.HandlePairReject(data, data.Length);
+                    }
                     else if (magic == Protocol.MagicDeckFrame && data.Length >= 56)
                     {
-                        ushort expectedPin = Protocol.PinHash16(Settings.RemoteDeckPin);
-                        if (expectedPin != 0)
+                        uint devId;
+                        bool notPaired;
+                        if (!DeckPairing.VerifyAuthenticatedFrame(data, data.Length, remote, out devId, out notPaired))
                         {
-                            ushort gotPin = BitConverter.ToUInt16(data, 52);
-                            if (gotPin != expectedPin) continue;
+                            if (DeckPairing.ShouldSendUnpaired(remote))
+                            {
+                                uint reason = notPaired ? DeckPairingManager.UnpairedReasonNotPaired : DeckPairingManager.UnpairedReasonInvalidMac;
+                                byte[] scdu = DeckPairingManager.BuildUnpairedPacket(devId, reason);
+                                lock (_remoteSendLock) { _remoteDeckUdp.Send(scdu, scdu.Length, remote); }
+                            }
+                            continue;
                         }
-
-                        uint devId = data.Length >= 60 ? BitConverter.ToUInt32(data, 56) : Protocol.Fnv1a32(remote.Address.GetAddressBytes());
                         if (devId == 0) devId = 1;
                         ControllerSession sess = GetOrCreateRemoteDeckSession(devId, null, remote);
 
@@ -3248,19 +3291,8 @@ namespace SCXInputBridge
                     else if (magic == Protocol.MagicDeckBye && data.Length >= 8)
                     {
                         uint devId;
-                        ushort gotPin;
-                        if (data.Length >= 12)
-                        {
-                            devId = BitConverter.ToUInt32(data, 4);
-                            gotPin = BitConverter.ToUInt16(data, 8);
-                        }
-                        else
-                        {
-                            devId = Protocol.Fnv1a32(remote.Address.GetAddressBytes());
-                            gotPin = BitConverter.ToUInt16(data, 4);
-                        }
-                        ushort expectedPin = Protocol.PinHash16(Settings.RemoteDeckPin);
-                        if (expectedPin != 0 && gotPin != expectedPin) continue;
+                        if (!DeckPairing.VerifyAuthenticatedBye(data, data.Length, out devId))
+                            continue;
 
                         string key = "deck_" + devId.ToString("x8");
                         ControllerSession gone = null;
@@ -3288,6 +3320,19 @@ namespace SCXInputBridge
                 }
             }
             CloseRemoteDeckUdp();
+        }
+
+        public bool SubmitDeckPin(uint deviceIdOrZero, string pin4, out string error)
+        {
+            return DeckPairing.BeginSubmitPin(deviceIdOrZero, pin4, SendRemoteDeckRaw, out error);
+        }
+
+        private void SendRemoteDeckRaw(IPEndPoint ep, byte[] pkt)
+        {
+            lock (_remoteSendLock)
+            {
+                try { if (_remoteDeckUdp != null && ep != null) _remoteDeckUdp.Send(pkt, pkt.Length, ep); } catch { }
+            }
         }
 
         private void CloseRemoteDeckUdp()
@@ -4553,12 +4598,15 @@ namespace SCXInputBridge
         private readonly WebUiServer _webServer;
         private readonly ModeToastForm _toastForm;
         private readonly ToolStripMenuItem _subControllers;
+        private readonly ToolStripMenuItem _miEnterPin;
         private readonly ToolStripMenuItem _subProfiles;
         private readonly ToolStripMenuItem _miAutoSwitch;
+        private DeckPinDialog _pinDialog = null;
         private readonly System.Windows.Forms.Timer _iconTimer;
         private int _tickCount = 0;
         private string _lastIconKey = "";
         private string _lastControllersSig = "";
+        private string _lastPinMenuText = "";
         private Icon _currentIcon = null;
 
         public TrayAppContext(DriverEngine engine)
@@ -4569,7 +4617,7 @@ namespace SCXInputBridge
             _toastForm = new ModeToastForm();
             IntPtr _forceHandle = _statsForm.Handle;
             if (_forceHandle == IntPtr.Zero) { }
-            _webServer = new WebUiServer(engine, MarshalOpenTester, MarshalBrowseVdf);
+            _webServer = new WebUiServer(engine, MarshalOpenTester, MarshalBrowseVdf, MarshalOpenEnterPin);
             _webServer.Start();
 
             ContextMenuStrip menu = new ContextMenuStrip();
@@ -4647,10 +4695,13 @@ namespace SCXInputBridge
             miExit.Click += (s, e) => ExitApp();
 
             _subControllers = new ToolStripMenuItem("Controllers (0 Connected)");
+            _miEnterPin = new ToolStripMenuItem("Enter PIN...");
+            _miEnterPin.Click += (s, e) => ShowEnterPin();
             menu.Items.AddRange(new ToolStripItem[]
             {
                 _miStatus,
                 _subControllers,
+                _miEnterPin,
                 new ToolStripSeparator(),
                 miConfig,
                 miImport,
@@ -4703,6 +4754,12 @@ namespace SCXInputBridge
             else ShowTester();
         }
 
+        private void MarshalOpenEnterPin()
+        {
+            if (_statsForm.InvokeRequired) _statsForm.BeginInvoke(new Action(ShowEnterPin));
+            else ShowEnterPin();
+        }
+
         private string MarshalBrowseVdf()
         {
             string chosen = "";
@@ -4749,6 +4806,22 @@ namespace SCXInputBridge
         {
             _testerForm.SelectDevice(deviceId);
             ShowTester();
+        }
+
+        private void ShowEnterPin()
+        {
+            if (_pinDialog == null || _pinDialog.IsDisposed)
+            {
+                _pinDialog = new DeckPinDialog(_engine.DeckPairing, (devId, pin) =>
+                {
+                    string err;
+                    bool ok = _engine.SubmitDeckPin(devId, pin, out err);
+                    return Tuple.Create(ok, err);
+                });
+            }
+            if (!_pinDialog.Visible) _pinDialog.Show();
+            _pinDialog.BringToFront();
+            _pinDialog.Activate();
         }
 
         private void ShowStats()
@@ -4957,6 +5030,18 @@ namespace SCXInputBridge
             _miSensHigh.Checked = sens > 1.2;
             _miScrCirc.Checked = _engine.Settings.LeftPadScrollMode == ScrollMode.Circular;
             _miScrVert.Checked = _engine.Settings.LeftPadScrollMode == ScrollMode.Vertical;
+
+            string pendingDeckName;
+            bool hasPendingPin = _engine.DeckPairing.HasPendingRequest(out pendingDeckName);
+            string pinMenuText = hasPendingPin ? ("Enter PIN (" + pendingDeckName + ")...") : "Enter PIN...";
+            if (pinMenuText != _lastPinMenuText)
+            {
+                _lastPinMenuText = pinMenuText;
+                _miEnterPin.Text = pinMenuText;
+                Font oldFont = _miEnterPin.Font;
+                _miEnterPin.Font = new Font(oldFont, hasPendingPin ? FontStyle.Bold : FontStyle.Regular);
+                _miEnterPin.ForeColor = hasPendingPin ? Color.FromArgb(26, 159, 255) : SystemColors.MenuText;
+            }
 
             string key;
             Color color;

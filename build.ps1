@@ -8,9 +8,10 @@ Write-Host "[1/2] Building sc_xinput_bridge.exe..."
 & $csc /nologo /optimize+ /warn:4 /target:winexe "/win32icon:$root\assets\app.ico" `
     "/resource:$root\ui\configurator.html,configurator.html" `
     "/resource:$root\assets\app.ico,app.ico" `
-    /r:System.Windows.Forms.dll /r:System.Drawing.dll "/out:$dist\sc_xinput_bridge.exe" `
+    /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Numerics.dll "/out:$dist\sc_xinput_bridge.exe" `
     "$root\src\sc_xinput_bridge.cs" `
     "$root\src\multi_device.cs" `
+    "$root\src\deck_pairing.cs" `
     "$root\src\steam_vdf.cs" `
     "$root\src\profile_model.cs" `
     "$root\src\profile_engine.cs" `

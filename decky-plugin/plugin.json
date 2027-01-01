@@ -1,0 +1,10 @@
+{
+  "name": "Deck Flight Aux",
+  "author": "Mithun",
+  "flags": ["root"],
+  "api_version": 1,
+  "publish": {
+    "tags": ["controller", "flight-sim", "hotas", "joystick", "udp", "vigem"],
+    "description": "Non-intrusive extra HID flight joystick (independent trackpad axes + 64 generic buttons) and low-latency UDP bridge to SteamControllerXInput on PC."
+  }
+}

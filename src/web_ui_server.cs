@@ -566,6 +566,7 @@ namespace SCXInputBridge
         private readonly DriverEngine _engine;
         private readonly Action _onOpenTester;
         private readonly Func<string> _onBrowseVdf;
+        private readonly Action _onOpenEnterPin;
         private TcpListener _listener;
         private Thread _thread;
         private volatile bool _running;
@@ -586,11 +587,12 @@ namespace SCXInputBridge
             _pendingSelectDeviceId = "";
         }
 
-        public WebUiServer(DriverEngine engine, Action onOpenTester, Func<string> onBrowseVdf)
+        public WebUiServer(DriverEngine engine, Action onOpenTester, Func<string> onBrowseVdf, Action onOpenEnterPin = null)
         {
             _engine = engine;
             _onOpenTester = onOpenTester;
             _onBrowseVdf = onBrowseVdf;
+            _onOpenEnterPin = onOpenEnterPin;
             _htmlBytes = LoadResource("configurator.html");
             _icoBytes = LoadResource("app.ico");
         }
@@ -904,6 +906,12 @@ namespace SCXInputBridge
                         WriteJson(ns, "{\"ok\":true}");
                         return;
                     }
+                    if (path == "/api/open-enter-pin" && method == "POST")
+                    {
+                        if (_onOpenEnterPin != null) _onOpenEnterPin();
+                        WriteJson(ns, "{\"ok\":true}");
+                        return;
+                    }
                     if (path == "/api/haptic-test" && method == "POST")
                     {
                         Dictionary<string, object> d = MiniJson.Parse(body) as Dictionary<string, object>;
@@ -1071,8 +1079,12 @@ namespace SCXInputBridge
             sb.Append(",\"deckGremlinPort\":").Append(Protocol.DeckGremlinPort);
             sb.Append(",\"pinSet\":").Append(!string.IsNullOrEmpty(st.RemoteDeckPin) ? "true" : "false");
             sb.Append(",\"vigemMode\":").Append(MiniJson.Esc(st.RemoteDeckViGEmMode.ToString()));
+            string pendingDeckName;
+            _engine.DeckPairing.HasPendingRequest(out pendingDeckName);
             sb.Append(",\"externalX360Detected\":").Append(_engine.IsExternalX360Detected ? "true" : "false");
             sb.Append(",\"deckGremlinConnected\":").Append(_engine.IsDeckGremlinConnected ? "true" : "false");
+            sb.Append(",\"pairedCount\":").Append(_engine.DeckPairing.ListPaired().Length);
+            sb.Append(",\"pendingDeckName\":").Append(MiniJson.Esc(pendingDeckName ?? ""));
             sb.Append("},\"pendingSelectDeviceId\":").Append(MiniJson.Esc(_pendingSelectDeviceId));
             sb.Append(",\"pendingSelectType\":").Append(MiniJson.Esc(_pendingSelectType));
             _pendingSelectDeviceId = "";
