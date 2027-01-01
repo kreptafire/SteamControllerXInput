@@ -1954,7 +1954,7 @@ namespace SCXInputBridge
         private long _switchDownMs = 0;
         private bool _switchFired = false;
         private uint _suppressMask = 0;
-        private ushort _tapPulseXusbMask = 0;
+        private uint _tapPulseTritonMask = 0;
         private long _tapPulseUntilMs = 0;
         private long _secondFlipHapticAtMs = 0;
         private long _lastHidPacketMs = 0;
@@ -2066,6 +2066,26 @@ namespace SCXInputBridge
                     "Controller Mode",
                     "Steam Controller (Xinput)  •  Xbox 360",
                     Color.FromArgb(32, 168, 92));
+            }
+        }
+
+        private void OnProfileActionSetChanged(string newSetName)
+        {
+            if (string.IsNullOrEmpty(newSetName)) return;
+            bool isDesk = string.Equals(newSetName, "Desktop", StringComparison.OrdinalIgnoreCase);
+            bool isPad = string.Equals(newSetName, "Gamepad", StringComparison.OrdinalIgnoreCase);
+            if (isDesk || isPad)
+            {
+                Settings.SetStandaloneDesktop(isDesk);
+                _desktopActiveNow = isDesk;
+                if (isDesk) ZeroPad(true);
+                FireHaptic(new HapticEvent { Fire = true, Side = Protocol.HapticSideBoth, Cmd = Protocol.HapticCmdClick, GainDb = -6 });
+                _secondFlipHapticAtMs = _sw.ElapsedMilliseconds + 90;
+                ShowModeToast(isDesk);
+            }
+            else
+            {
+                EnqueueToast("Action Set: " + newSetName, "Profile: " + Profiles.GetById(_autoMatchedProfileId ?? Settings.ActiveProfileId).Name, Color.FromArgb(26, 159, 255));
             }
         }
 
@@ -2358,10 +2378,6 @@ namespace SCXInputBridge
             ushort outBtns = Protocol.MapButtonsToXusb(st.Buttons);
             if (suppressXusbMask != 0)
                 outBtns = (ushort)(outBtns & ~suppressXusbMask);
-            if (_tapPulseXusbMask != 0 && nowMs < _tapPulseUntilMs)
-                outBtns |= _tapPulseXusbMask;
-            else if (_tapPulseXusbMask != 0 && nowMs >= _tapPulseUntilMs)
-                _tapPulseXusbMask = 0;
             byte outLt = Protocol.MapTriggerToByte(st.TrigL);
             byte outRt = Protocol.MapTriggerToByte(st.TrigR);
             short outLx = lx, outLy = ly, outRx = rx, outRy = ry;
@@ -2428,7 +2444,7 @@ namespace SCXInputBridge
             _switchDown = false;
             _switchFired = false;
             _suppressMask = 0;
-            _tapPulseXusbMask = 0;
+            _tapPulseTritonMask = 0;
             _tapPulseUntilMs = 0;
             _desktopActiveNow = false;
             _desktop.ReleaseAll();
@@ -2540,9 +2556,15 @@ namespace SCXInputBridge
                     {
                         string idleProfId = _autoMatchedProfileId ?? Settings.ActiveProfileId;
                         _profileRuntime.TickIdle(Profiles.GetById(idleProfId), nowSec, nowMs, FireHaptic);
-                        if (_tapPulseXusbMask != 0 && nowMs >= _tapPulseUntilMs)
+                        if (_tapPulseTritonMask != 0 && nowMs >= _tapPulseUntilMs)
                         {
-                            _tapPulseXusbMask = 0;
+                            uint endedMask = _tapPulseTritonMask;
+                            _tapPulseTritonMask = 0;
+                            // Push one release tick so a replayed tap releases keyboard/X360 cleanly even during idle frames
+                            TritonState relSt = _lastRawState;
+                            relSt.Buttons &= ~endedMask;
+                            ushort rBtns; byte rLt, rRt; short rLx, rLy, rRx, rRy;
+                            _profileRuntime.Process(Profiles.GetById(idleProfId), ref relSt, _prevRawBtns, nowSec, nowMs, endedMask, FireHaptic, OnProfileActionSetChanged, out rBtns, out rLt, out rRt, out rLx, out rLy, out rRx, out rRy);
                             ZeroPad(false);
                         }
                     }
@@ -2589,7 +2611,7 @@ namespace SCXInputBridge
                     _switchDown = false;
                     _switchFired = false;
                     _suppressMask = 0;
-                    _tapPulseXusbMask = 0;
+                    _tapPulseTritonMask = 0;
                     _tapPulseUntilMs = 0;
                     PushState(ref st);
                     lastHbMs = nowMs;
@@ -2616,7 +2638,7 @@ namespace SCXInputBridge
                 }
 
                 // Customizable Desktop <-> Controller switch when no game client is focused
-                ushort suppressXusbMask = 0;
+                uint suppressTritonMask = 0;
                 if (!appFocused)
                 {
                     DesktopSwitchBinding swBind = Settings.DesktopSwitch;
@@ -2630,7 +2652,7 @@ namespace SCXInputBridge
                     else if (SwitchMeta.IsHold(swBind))
                     {
                         _suppressMask = 0;
-                        suppressXusbMask = SwitchMeta.HoldXusbMask(swBind);
+                        suppressTritonMask = swMask;
                         bool bNow = (st.Buttons & swMask) != 0;
                         bool bPrev = (prevBtns & swMask) != 0;
                         if (bNow && !bPrev)
@@ -2648,16 +2670,9 @@ namespace SCXInputBridge
                         {
                             if (_switchDown && !_switchFired)
                             {
-                                if (useDesktop)
-                                {
-                                    ushort vk = SwitchMeta.HoldDesktopVk(swBind);
-                                    if (vk != 0) _desktop.PulseKey(vk, false, nowMs, 60);
-                                }
-                                else if (suppressXusbMask != 0)
-                                {
-                                    _tapPulseXusbMask = suppressXusbMask;
-                                    _tapPulseUntilMs = nowMs + 60;
-                                }
+                                // Released early: replay clean tap through ProfileRuntime (Escape/Tab/Start/etc.)
+                                _tapPulseTritonMask = swMask;
+                                _tapPulseUntilMs = nowMs + 60;
                             }
                             _switchDown = false;
                         }
@@ -2678,7 +2693,7 @@ namespace SCXInputBridge
                             if ((st.Buttons & _suppressMask) == 0)
                                 _suppressMask = 0;
                             else
-                                suppressXusbMask = SwitchMeta.TritonMaskToXusb(_suppressMask);
+                                suppressTritonMask = _suppressMask;
                         }
                     }
                 }
@@ -2687,59 +2702,67 @@ namespace SCXInputBridge
                     _switchDown = false;
                     _switchFired = false;
                     _suppressMask = 0;
-                    _tapPulseXusbMask = 0;
+                    _tapPulseTritonMask = 0;
                     _tapPulseUntilMs = 0;
                 }
 
-                if (_desktopActiveNow)
-                {
-                    ControllerProfile deskProf = Profiles.GetById(_autoMatchedProfileId ?? Settings.ActiveProfileId);
-                    bool hasDesktopSet = false;
-                    for (int si = 0; si < deskProf.ActionSets.Count; si++)
-                        if (string.Equals(deskProf.ActionSets[si].Name, "Desktop", StringComparison.OrdinalIgnoreCase))
-                            hasDesktopSet = true;
-                    if (!hasDesktopSet) deskProf = Profiles.GetDesktopProfile();
-
-                    ushort dBtns; byte dLt, dRt; short dLx, dLy, dRx, dRy;
-                    _profileRuntime.Process(deskProf, ref st, prevBtns, nowSec, nowMs, suppressXusbMask, FireHaptic, out dBtns, out dLt, out dRt, out dLx, out dLy, out dRx, out dRy);
-                }
-                else if (appFocused)
+                if (appFocused)
                 {
                     _profileRuntime.ReleaseAll();
-                    ApplyStateToX360(ref st, readDoneTicks, nowMs, suppressXusbMask);
+                    ApplyStateToX360(ref st, readDoneTicks, nowMs, SwitchMeta.TritonMaskToXusb(suppressTritonMask));
                 }
                 else
                 {
-                    string effProfId = _autoMatchedProfileId ?? Settings.ActiveProfileId;
-                    ControllerProfile effProf = Profiles.GetById(effProfId);
-                    ushort pBtns;
-                    byte pLt, pRt;
-                    short pLx, pLy, pRx, pRy;
-                    _profileRuntime.Process(effProf, ref st, prevBtns, nowSec, nowMs, suppressXusbMask, FireHaptic, out pBtns, out pLt, out pRt, out pLx, out pLy, out pRx, out pRy);
-                    if (_tapPulseXusbMask != 0 && nowMs < _tapPulseUntilMs)
-                        pBtns |= _tapPulseXusbMask;
-                    bool changed;
-                    bool nonZero = (pBtns != 0 || pLt != 0 || pRt != 0 || pLx != 0 || pLy != 0 || pRx != 0 || pRy != 0);
-                    lock (_stateLock)
+                    ControllerProfile effProf = Profiles.GetById(_autoMatchedProfileId ?? Settings.ActiveProfileId);
+                    if (_desktopActiveNow)
                     {
-                        changed = (pBtns != _outBtns || pLt != _outLt || pRt != _outRt || pLx != _outLx || pLy != _outLy || pRx != _outRx || pRy != _outRy);
-                        if (changed || (nonZero && (nowMs - _lastSubmitMs) >= KeepaliveMs))
-                        {
-                            _outBtns = pBtns; _outLt = pLt; _outRt = pRt;
-                            _outLx = pLx; _outLy = pLy; _outRx = pRx; _outRy = pRy;
-                            _lastSubmitMs = nowMs;
-                        }
-                        else
-                        {
-                            changed = false;
-                        }
+                        bool hasDesktopSet = false;
+                        for (int si = 0; si < effProf.ActionSets.Count; si++)
+                            if (string.Equals(effProf.ActionSets[si].Name, "Desktop", StringComparison.OrdinalIgnoreCase))
+                                hasDesktopSet = true;
+                        if (!hasDesktopSet) effProf = Profiles.GetDesktopProfile();
                     }
-                    if (changed && _pad.IsPluggedIn)
+
+                    TritonState stForProfile = st;
+                    uint effSuppress = suppressTritonMask;
+                    if (_tapPulseTritonMask != 0 && nowMs < _tapPulseUntilMs)
                     {
-                        _pad.SubmitReport(pBtns, pLt, pRt, pLx, pLy, pRx, pRy);
-                        long doneTicks = Stopwatch.GetTimestamp();
-                        double us = (doneTicks - readDoneTicks) * 1000000.0 / Stopwatch.Frequency;
-                        if (us >= 0.0 && us < 500000.0) RecordLatencyUs(us);
+                        stForProfile.Buttons = (st.Buttons & ~suppressTritonMask) | _tapPulseTritonMask;
+                        effSuppress = 0;
+                    }
+                    else if (_tapPulseTritonMask != 0 && nowMs >= _tapPulseUntilMs)
+                    {
+                        _tapPulseTritonMask = 0;
+                    }
+
+                    ushort pBtns; byte pLt, pRt; short pLx, pLy, pRx, pRy;
+                    _profileRuntime.Process(effProf, ref stForProfile, prevBtns, nowSec, nowMs, effSuppress, FireHaptic, OnProfileActionSetChanged, out pBtns, out pLt, out pRt, out pLx, out pLy, out pRx, out pRy);
+
+                    if (!_desktopActiveNow)
+                    {
+                        bool changed;
+                        bool nonZero = (pBtns != 0 || pLt != 0 || pRt != 0 || pLx != 0 || pLy != 0 || pRx != 0 || pRy != 0);
+                        lock (_stateLock)
+                        {
+                            changed = (pBtns != _outBtns || pLt != _outLt || pRt != _outRt || pLx != _outLx || pLy != _outLy || pRx != _outRx || pRy != _outRy);
+                            if (changed || (nonZero && (nowMs - _lastSubmitMs) >= KeepaliveMs))
+                            {
+                                _outBtns = pBtns; _outLt = pLt; _outRt = pRt;
+                                _outLx = pLx; _outLy = pLy; _outRx = pRx; _outRy = pRy;
+                                _lastSubmitMs = nowMs;
+                            }
+                            else
+                            {
+                                changed = false;
+                            }
+                        }
+                        if (changed && _pad.IsPluggedIn)
+                        {
+                            _pad.SubmitReport(pBtns, pLt, pRt, pLx, pLy, pRx, pRy);
+                            long doneTicks = Stopwatch.GetTimestamp();
+                            double us = (doneTicks - readDoneTicks) * 1000000.0 / Stopwatch.Frequency;
+                            if (us >= 0.0 && us < 500000.0) RecordLatencyUs(us);
+                        }
                     }
                 }
 

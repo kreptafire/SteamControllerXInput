@@ -17,6 +17,8 @@ namespace SCXInputBridge
             public bool TurboPulseOn;
             public long PulseUntilMs;
             public bool ActiveOut;
+            public bool PrevTriggered;
+            public long DeferredReleaseAtMs;
         }
 
         private sealed class PadState
@@ -179,11 +181,52 @@ namespace SCXInputBridge
             TickPadCoast(_leftPad, set.LeftPad, Protocol.HapticSideLeft, nowSec, onHaptic);
             TickPadCoast(_rightPad, set.RightPad, Protocol.HapticSideRight, nowSec, onHaptic);
 
-            // Clear expired short pulses
+            // Clear expired short pulses / deferred single-taps and release any keys/mouse held solely for them
+            bool anyExpired = false;
             foreach (KeyValuePair<string, ActState> kv in _actStates)
             {
-                if (kv.Value.PulseUntilMs > 0 && nowMs >= kv.Value.PulseUntilMs)
-                    kv.Value.PulseUntilMs = 0;
+                ActState st = kv.Value;
+                if (st.PulseUntilMs > 0 && nowMs >= st.PulseUntilMs)
+                {
+                    st.PulseUntilMs = 0;
+                    st.ActiveOut = false;
+                    st.PrevTriggered = false;
+                    anyExpired = true;
+                }
+                if (st.DeferredReleaseAtMs > 0 && nowMs >= st.DeferredReleaseAtMs)
+                {
+                    st.DeferredReleaseAtMs = 0;
+                    st.PulseUntilMs = nowMs + 55;
+                    anyExpired = true;
+                }
+            }
+            if (anyExpired && (_heldKeys.Count > 0 || _heldMouse[0] || _heldMouse[1] || _heldMouse[2] || _heldMouse[3] || _heldMouse[4]))
+            {
+                bool anyActive = false;
+                foreach (KeyValuePair<string, ActState> kv in _actStates)
+                {
+                    if (kv.Value.ActiveOut || (kv.Value.PulseUntilMs > 0 && nowMs < kv.Value.PulseUntilMs))
+                    {
+                        anyActive = true;
+                        break;
+                    }
+                }
+                if (!anyActive)
+                {
+                    foreach (ushort vk in _heldKeys)
+                    {
+                        try { Native.SendKey(vk, false, KeyCatalog.IsExtended(vk)); } catch { }
+                    }
+                    _heldKeys.Clear();
+                    for (int i = 0; i < _heldMouse.Length; i++)
+                    {
+                        if (_heldMouse[i])
+                        {
+                            try { Native.SendMouseButton(i, false); } catch { }
+                            _heldMouse[i] = false;
+                        }
+                    }
+                }
             }
         }
 
@@ -216,8 +259,9 @@ namespace SCXInputBridge
             uint prevBtns,
             double nowSec,
             long nowMs,
-            ushort externalSuppressXusb,
+            uint suppressTritonBtns,
             Action<HapticEvent> onHaptic,
+            Action<string> onActionSetChanged,
             out ushort outXusbBtns,
             out byte outLt,
             out byte outRt,
@@ -240,46 +284,48 @@ namespace SCXInputBridge
             if (setIdx < 0 || setIdx >= profile.ActionSets.Count) setIdx = 0;
             ActionSetConfig set = profile.ActionSets[setIdx];
             _activeSetName = set.Name;
+            int prevBaseSetIdx = _baseSetIdx;
 
+            uint effBtns = st.Buttons & ~suppressTritonBtns;
             double outLxF = 0, outLyF = 0, outRxF = 0, outRyF = 0;
             byte lTrigVal = Protocol.MapTriggerToByte(st.TrigL);
             byte rTrigVal = Protocol.MapTriggerToByte(st.TrigR);
             double ltNorm = lTrigVal / 255.0;
             double rtNorm = rTrigVal / 255.0;
-            bool ltClick = (st.Buttons & Protocol.BtnLeftTrigClick) != 0;
-            bool rtClick = (st.Buttons & Protocol.BtnRightTrigClick) != 0;
+            bool ltClick = (effBtns & Protocol.BtnLeftTrigClick) != 0;
+            bool rtClick = (effBtns & Protocol.BtnRightTrigClick) != 0;
 
             // 1. Digital buttons & back grips
-            EvalSlot(profile, set, ControlSlot.A, (st.Buttons & Protocol.BtnA) != 0, nowMs, Protocol.HapticSideBoth, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
-            EvalSlot(profile, set, ControlSlot.B, (st.Buttons & Protocol.BtnB) != 0, nowMs, Protocol.HapticSideBoth, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
-            EvalSlot(profile, set, ControlSlot.X, (st.Buttons & Protocol.BtnX) != 0, nowMs, Protocol.HapticSideBoth, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
-            EvalSlot(profile, set, ControlSlot.Y, (st.Buttons & Protocol.BtnY) != 0, nowMs, Protocol.HapticSideBoth, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
-            EvalSlot(profile, set, ControlSlot.L1, (st.Buttons & Protocol.BtnL1) != 0, nowMs, Protocol.HapticSideLeft, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
-            EvalSlot(profile, set, ControlSlot.R1, (st.Buttons & Protocol.BtnR1) != 0, nowMs, Protocol.HapticSideRight, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
-            EvalSlot(profile, set, ControlSlot.View, (st.Buttons & Protocol.BtnView) != 0, nowMs, Protocol.HapticSideBoth, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
-            EvalSlot(profile, set, ControlSlot.Menu, (st.Buttons & Protocol.BtnMenu) != 0, nowMs, Protocol.HapticSideBoth, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
-            EvalSlot(profile, set, ControlSlot.Steam, (st.Buttons & Protocol.BtnSteam) != 0, nowMs, Protocol.HapticSideLeft, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
-            EvalSlot(profile, set, ControlSlot.Qam, (st.Buttons & Protocol.BtnQam) != 0, nowMs, Protocol.HapticSideRight, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
-            EvalSlot(profile, set, ControlSlot.L4, (st.Buttons & Protocol.BtnL4) != 0, nowMs, Protocol.HapticSideLeft, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
-            EvalSlot(profile, set, ControlSlot.L5, (st.Buttons & Protocol.BtnL5) != 0, nowMs, Protocol.HapticSideLeft, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
-            EvalSlot(profile, set, ControlSlot.R4, (st.Buttons & Protocol.BtnR4) != 0, nowMs, Protocol.HapticSideRight, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
-            EvalSlot(profile, set, ControlSlot.R5, (st.Buttons & Protocol.BtnR5) != 0, nowMs, Protocol.HapticSideRight, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
-            EvalSlot(profile, set, ControlSlot.LeftGripTouch, (st.Buttons & Protocol.BtnLeftGripTouch) != 0, nowMs, Protocol.HapticSideLeft, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
-            EvalSlot(profile, set, ControlSlot.RightGripTouch, (st.Buttons & Protocol.BtnRightGripTouch) != 0, nowMs, Protocol.HapticSideRight, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
+            EvalSlot(profile, set, ControlSlot.A, (effBtns & Protocol.BtnA) != 0, nowMs, Protocol.HapticSideBoth, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
+            EvalSlot(profile, set, ControlSlot.B, (effBtns & Protocol.BtnB) != 0, nowMs, Protocol.HapticSideBoth, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
+            EvalSlot(profile, set, ControlSlot.X, (effBtns & Protocol.BtnX) != 0, nowMs, Protocol.HapticSideBoth, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
+            EvalSlot(profile, set, ControlSlot.Y, (effBtns & Protocol.BtnY) != 0, nowMs, Protocol.HapticSideBoth, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
+            EvalSlot(profile, set, ControlSlot.L1, (effBtns & Protocol.BtnL1) != 0, nowMs, Protocol.HapticSideLeft, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
+            EvalSlot(profile, set, ControlSlot.R1, (effBtns & Protocol.BtnR1) != 0, nowMs, Protocol.HapticSideRight, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
+            EvalSlot(profile, set, ControlSlot.View, (effBtns & Protocol.BtnView) != 0, nowMs, Protocol.HapticSideBoth, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
+            EvalSlot(profile, set, ControlSlot.Menu, (effBtns & Protocol.BtnMenu) != 0, nowMs, Protocol.HapticSideBoth, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
+            EvalSlot(profile, set, ControlSlot.Steam, (effBtns & Protocol.BtnSteam) != 0, nowMs, Protocol.HapticSideLeft, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
+            EvalSlot(profile, set, ControlSlot.Qam, (effBtns & Protocol.BtnQam) != 0, nowMs, Protocol.HapticSideRight, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
+            EvalSlot(profile, set, ControlSlot.L4, (effBtns & Protocol.BtnL4) != 0, nowMs, Protocol.HapticSideLeft, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
+            EvalSlot(profile, set, ControlSlot.L5, (effBtns & Protocol.BtnL5) != 0, nowMs, Protocol.HapticSideLeft, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
+            EvalSlot(profile, set, ControlSlot.R4, (effBtns & Protocol.BtnR4) != 0, nowMs, Protocol.HapticSideRight, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
+            EvalSlot(profile, set, ControlSlot.R5, (effBtns & Protocol.BtnR5) != 0, nowMs, Protocol.HapticSideRight, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
+            EvalSlot(profile, set, ControlSlot.LeftGripTouch, (effBtns & Protocol.BtnLeftGripTouch) != 0, nowMs, Protocol.HapticSideLeft, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
+            EvalSlot(profile, set, ControlSlot.RightGripTouch, (effBtns & Protocol.BtnRightGripTouch) != 0, nowMs, Protocol.HapticSideRight, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
 
             // Stick clicks handled here only if stick doesn't override ClickAction separately
             if (set.LeftStick.ClickAction.Primary.Target.Kind == OutputKind.None)
-                EvalSlot(profile, set, ControlSlot.L3, (st.Buttons & Protocol.BtnL3) != 0, nowMs, Protocol.HapticSideLeft, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
+                EvalSlot(profile, set, ControlSlot.L3, (effBtns & Protocol.BtnL3) != 0, nowMs, Protocol.HapticSideLeft, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
             if (set.RightStick.ClickAction.Primary.Target.Kind == OutputKind.None)
-                EvalSlot(profile, set, ControlSlot.R3, (st.Buttons & Protocol.BtnR3) != 0, nowMs, Protocol.HapticSideRight, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
+                EvalSlot(profile, set, ControlSlot.R3, (effBtns & Protocol.BtnR3) != 0, nowMs, Protocol.HapticSideRight, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
 
             // 2. D-Pad
             if (!set.DpadUdpOverride)
             {
-                EvalSlot(profile, set, ControlSlot.DpadUp, (st.Buttons & Protocol.BtnDpadUp) != 0, nowMs, Protocol.HapticSideLeft, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
-                EvalSlot(profile, set, ControlSlot.DpadDown, (st.Buttons & Protocol.BtnDpadDown) != 0, nowMs, Protocol.HapticSideLeft, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
-                EvalSlot(profile, set, ControlSlot.DpadLeft, (st.Buttons & Protocol.BtnDpadLeft) != 0, nowMs, Protocol.HapticSideLeft, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
-                EvalSlot(profile, set, ControlSlot.DpadRight, (st.Buttons & Protocol.BtnDpadRight) != 0, nowMs, Protocol.HapticSideLeft, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
+                EvalSlot(profile, set, ControlSlot.DpadUp, (effBtns & Protocol.BtnDpadUp) != 0, nowMs, Protocol.HapticSideLeft, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
+                EvalSlot(profile, set, ControlSlot.DpadDown, (effBtns & Protocol.BtnDpadDown) != 0, nowMs, Protocol.HapticSideLeft, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
+                EvalSlot(profile, set, ControlSlot.DpadLeft, (effBtns & Protocol.BtnDpadLeft) != 0, nowMs, Protocol.HapticSideLeft, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
+                EvalSlot(profile, set, ControlSlot.DpadRight, (effBtns & Protocol.BtnDpadRight) != 0, nowMs, Protocol.HapticSideLeft, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
             }
 
             // 3. Dual-stage triggers
@@ -287,19 +333,15 @@ namespace SCXInputBridge
             EvalTrigger(profile, set.RightTrigger, "RT", rtNorm, rTrigVal, rtClick, ref _rtSoftFired, ref _rtFullLatch, Protocol.HapticSideRight, nowMs, onHaptic, ref outXusbBtns, ref outLt, ref outRt);
 
             // 4. Joysticks
-            EvalStick(profile, set.LeftStick, "LS", st.Lsx, st.Lsy, (st.Buttons & Protocol.BtnL3) != 0, (st.Buttons & Protocol.BtnLeftStickTouch) != 0, Protocol.HapticSideLeft, nowMs, onHaptic, ref outXusbBtns, ref outLt, ref outRt, ref outLxF, ref outLyF, ref outRxF, ref outRyF);
-            EvalStick(profile, set.RightStick, "RS", st.Rsx, st.Rsy, (st.Buttons & Protocol.BtnR3) != 0, (st.Buttons & Protocol.BtnRightStickTouch) != 0, Protocol.HapticSideRight, nowMs, onHaptic, ref outXusbBtns, ref outLt, ref outRt, ref outLxF, ref outLyF, ref outRxF, ref outRyF);
+            EvalStick(profile, set.LeftStick, "LS", st.Lsx, st.Lsy, (effBtns & Protocol.BtnL3) != 0, (effBtns & Protocol.BtnLeftStickTouch) != 0, Protocol.HapticSideLeft, nowMs, onHaptic, ref outXusbBtns, ref outLt, ref outRt, ref outLxF, ref outLyF, ref outRxF, ref outRyF);
+            EvalStick(profile, set.RightStick, "RS", st.Rsx, st.Rsy, (effBtns & Protocol.BtnR3) != 0, (effBtns & Protocol.BtnRightStickTouch) != 0, Protocol.HapticSideRight, nowMs, onHaptic, ref outXusbBtns, ref outLt, ref outRt, ref outLxF, ref outLyF, ref outRxF, ref outRyF);
 
             // 5. Trackpads
-            EvalPad(profile, _leftPad, set.LeftPad, "LP", (st.Buttons & Protocol.BtnLeftPadTouch) != 0, (st.Buttons & Protocol.BtnLeftPadClick) != 0, st.Lpx, st.Lpy, Protocol.HapticSideLeft, nowSec, nowMs, onHaptic, ref outXusbBtns, ref outLt, ref outRt, ref outLxF, ref outLyF, ref outRxF, ref outRyF);
-            EvalPad(profile, _rightPad, set.RightPad, "RP", (st.Buttons & Protocol.BtnRightPadTouch) != 0, (st.Buttons & Protocol.BtnRightPadClick) != 0, st.Rpx, st.Rpy, Protocol.HapticSideRight, nowSec, nowMs, onHaptic, ref outXusbBtns, ref outLt, ref outRt, ref outLxF, ref outLyF, ref outRxF, ref outRyF);
+            EvalPad(profile, _leftPad, set.LeftPad, "LP", (effBtns & Protocol.BtnLeftPadTouch) != 0, (effBtns & Protocol.BtnLeftPadClick) != 0, st.Lpx, st.Lpy, Protocol.HapticSideLeft, nowSec, nowMs, onHaptic, ref outXusbBtns, ref outLt, ref outRt, ref outLxF, ref outLyF, ref outRxF, ref outRyF);
+            EvalPad(profile, _rightPad, set.RightPad, "RP", (effBtns & Protocol.BtnRightPadTouch) != 0, (effBtns & Protocol.BtnRightPadClick) != 0, st.Rpx, st.Rpy, Protocol.HapticSideRight, nowSec, nowMs, onHaptic, ref outXusbBtns, ref outLt, ref outRt, ref outLxF, ref outLyF, ref outRxF, ref outRyF);
 
             // 6. Gyroscope
             EvalGyro(set.Gyro, ref st, ltNorm, rtNorm, ltClick, rtClick, ref outLxF, ref outLyF, ref outRxF, ref outRyF);
-
-            // Apply external Desktop-switch suppression mask
-            if (externalSuppressXusb != 0)
-                outXusbBtns = (ushort)(outXusbBtns & ~externalSuppressXusb);
 
             // Clamp combined analog axes
             outLx = ClampAxis(outLxF);
@@ -345,9 +387,15 @@ namespace SCXInputBridge
                 }
             }
 
-            // Update active action set name for UI readout
+            // Update active action set name & notify caller if a profile ActionSet binding flipped sets
             if (_holdSetIdx >= 0 && _holdSetIdx < profile.ActionSets.Count)
                 _activeSetName = profile.ActionSets[_holdSetIdx].Name;
+            else if (_baseSetIdx >= 0 && _baseSetIdx < profile.ActionSets.Count)
+            {
+                _activeSetName = profile.ActionSets[_baseSetIdx].Name;
+                if (_baseSetIdx != prevBaseSetIdx && onActionSetChanged != null)
+                    onActionSetChanged(_activeSetName);
+            }
         }
 
         private static short ClampAxis(double norm)
@@ -365,6 +413,30 @@ namespace SCXInputBridge
         private void EvalBinding(ControllerProfile profile, string idPrefix, ButtonBinding binding, bool rawDown, long nowMs, byte hapSide, Action<HapticEvent> onHaptic, ref ushort outBtns, ref byte outLt, ref byte outRt)
         {
             if (binding == null || binding.Activators == null) return;
+
+            bool hasLong = false;
+            int minLongMs = int.MaxValue;
+            bool hasDouble = false;
+            int maxDoubleMs = 250;
+            for (int i = 0; i < binding.Activators.Count; i++)
+            {
+                ActivatorEntry check = binding.Activators[i];
+                if (check == null || check.Target == null || check.Target.Kind == OutputKind.None || check.Target.Kind == OutputKind.UdpPlugin)
+                    continue;
+                if (check.Kind == ActivatorKind.LongPress)
+                {
+                    hasLong = true;
+                    int lm = Math.Max(120, check.HoldOrWindowMs);
+                    if (lm < minLongMs) minLongMs = lm;
+                }
+                else if (check.Kind == ActivatorKind.DoublePress)
+                {
+                    hasDouble = true;
+                    int dm = Math.Max(120, check.HoldOrWindowMs);
+                    if (dm > maxDoubleMs) maxDoubleMs = dm;
+                }
+            }
+
             for (int i = 0; i < binding.Activators.Count; i++)
             {
                 ActivatorEntry ae = binding.Activators[i];
@@ -381,7 +453,45 @@ namespace SCXInputBridge
                 switch (ae.Kind)
                 {
                     case ActivatorKind.Regular:
-                        triggered = rawDown;
+                        if (hasLong)
+                        {
+                            // Defer Regular press until release so holding for LongPress never leaks the tap action
+                            if (rising) { s.DownMs = nowMs; s.LongFired = false; s.DeferredReleaseAtMs = 0; }
+                            if (rawDown && (nowMs - s.DownMs) >= minLongMs) s.LongFired = true;
+                            if (falling && !s.LongFired) s.PulseUntilMs = nowMs + 55;
+                            triggered = s.PulseUntilMs > 0 && nowMs < s.PulseUntilMs;
+                        }
+                        else if (hasDouble)
+                        {
+                            // Defer Regular press until double-tap window expires without a second press
+                            if (rising)
+                            {
+                                if (s.DeferredReleaseAtMs > 0 && nowMs < s.DeferredReleaseAtMs)
+                                {
+                                    s.DeferredReleaseAtMs = 0;
+                                    s.DoubleActive = true;
+                                }
+                                else
+                                {
+                                    s.DoubleActive = false;
+                                }
+                            }
+                            if (falling)
+                            {
+                                if (!s.DoubleActive) s.DeferredReleaseAtMs = nowMs + maxDoubleMs;
+                                s.DoubleActive = false;
+                            }
+                            if (s.DeferredReleaseAtMs > 0 && nowMs >= s.DeferredReleaseAtMs)
+                            {
+                                s.DeferredReleaseAtMs = 0;
+                                s.PulseUntilMs = nowMs + 55;
+                            }
+                            triggered = s.PulseUntilMs > 0 && nowMs < s.PulseUntilMs;
+                        }
+                        else
+                        {
+                            triggered = rawDown;
+                        }
                         break;
                     case ActivatorKind.LongPress:
                         if (rising) { s.DownMs = nowMs; s.LongFired = false; }
@@ -448,8 +558,10 @@ namespace SCXInputBridge
                     s.NextTurboMs = 0;
                 }
 
+                bool actEdge = triggered && !s.PrevTriggered;
+                s.PrevTriggered = triggered;
                 if (triggered)
-                    ApplyTarget(profile, ae.Target, rising || (ae.Kind == ActivatorKind.DoublePress && triggered), ref outBtns, ref outLt, ref outRt);
+                    ApplyTarget(profile, ae.Target, actEdge, ref outBtns, ref outLt, ref outRt);
             }
         }
 
