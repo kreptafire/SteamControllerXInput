@@ -317,6 +317,67 @@ namespace SCXInputBridge
             return map;
         }
 
+        public static string FindSteamDesktopConfigPath()
+        {
+            string steamRoot = FindSteamRoot();
+            if (string.IsNullOrEmpty(steamRoot)) return "";
+            string cfgRoot = Path.Combine(steamRoot, @"steamapps\common\Steam Controller Configs");
+            if (Directory.Exists(cfgRoot))
+            {
+                try
+                {
+                    string[] userDirs = Directory.GetDirectories(cfgRoot);
+                    for (int i = 0; i < userDirs.Length; i++)
+                    {
+                        string triton = Path.Combine(userDirs[i], @"config\413080\controller_triton.vdf");
+                        if (File.Exists(triton)) return triton;
+                    }
+                    for (int i = 0; i < userDirs.Length; i++)
+                    {
+                        string neptune = Path.Combine(userDirs[i], @"config\413080\controller_neptune.vdf");
+                        if (File.Exists(neptune)) return neptune;
+                    }
+                }
+                catch { }
+            }
+            string fallback = Path.Combine(steamRoot, @"controller_base\desktop_neptune.vdf");
+            return File.Exists(fallback) ? fallback : "";
+        }
+
+        public static string FindSteamAssetPath(string kind, string fileName)
+        {
+            if (string.IsNullOrEmpty(fileName)) return "";
+            if (fileName.Contains("..") || fileName.Contains("/") || fileName.Contains("\\") || fileName.Contains(":"))
+                return "";
+            string ext = Path.GetExtension(fileName).ToLowerInvariant();
+            if (ext != ".svg" && ext != ".png") return "";
+            for (int i = 0; i < fileName.Length; i++)
+            {
+                char c = fileName[i];
+                bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+                if (!ok) return "";
+            }
+            string steamRoot = FindSteamRoot();
+            if (string.IsNullOrEmpty(steamRoot)) return "";
+            string rel;
+            if (string.Equals(kind, "controller", StringComparison.OrdinalIgnoreCase))
+                rel = @"steamui\images\controller";
+            else if (string.Equals(kind, "glyph", StringComparison.OrdinalIgnoreCase))
+                rel = @"controller_base\images\api\dark";
+            else
+                return "";
+            string full = Path.Combine(Path.Combine(steamRoot, rel), fileName);
+            return File.Exists(full) ? full : "";
+        }
+
+        private static string SpecialAppName(string appId)
+        {
+            if (appId == "413080") return "Steam Desktop Configuration";
+            if (appId == "413090") return "Steam Guide Chord";
+            if (appId == "769") return "Steam Big Picture";
+            return null;
+        }
+
         private static void AddConfigEntry(List<SteamConfigEntry> list, string filePath, string category, string gameOrFolder, Dictionary<string, string> appNames)
         {
             if (!File.Exists(filePath)) return;
@@ -345,8 +406,8 @@ namespace SCXInputBridge
                 if (string.IsNullOrEmpty(title) || title.StartsWith("#"))
                     title = Path.GetFileNameWithoutExtension(filePath).Replace("controller_neptune_", "").Replace("_controller_config", "").Replace("_", " ");
 
-                string game = gameOrFolder;
-                if (!string.IsNullOrEmpty(gameOrFolder) && appNames != null && appNames.ContainsKey(gameOrFolder))
+                string game = SpecialAppName(gameOrFolder) ?? gameOrFolder;
+                if (game == gameOrFolder && !string.IsNullOrEmpty(gameOrFolder) && appNames != null && appNames.ContainsKey(gameOrFolder))
                     game = appNames[gameOrFolder];
 
                 SteamConfigEntry e = new SteamConfigEntry();
@@ -396,6 +457,32 @@ namespace SCXInputBridge
                                 Match m = Regex.Match(vdfs[j], @"\\apps\\(\d+)\\", RegexOptions.IgnoreCase);
                                 string appId = m.Success ? m.Groups[1].Value : "Custom App";
                                 AddConfigEntry(list, vdfs[j], "My Steam Configs", appId, appNames);
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            // 1b. Steam Controller Configs (413080 Desktop + all per-game autosaves/layouts)
+            string scCfgRoot = Path.Combine(steamRoot, @"steamapps\common\Steam Controller Configs");
+            if (Directory.Exists(scCfgRoot))
+            {
+                try
+                {
+                    string[] userDirs = Directory.GetDirectories(scCfgRoot);
+                    for (int i = 0; i < userDirs.Length; i++)
+                    {
+                        string cfgDir = Path.Combine(userDirs[i], "config");
+                        if (!Directory.Exists(cfgDir)) continue;
+                        string[] appDirs = Directory.GetDirectories(cfgDir);
+                        for (int j = 0; j < appDirs.Length; j++)
+                        {
+                            string appId = Path.GetFileName(appDirs[j]);
+                            string[] vdfs = Directory.GetFiles(appDirs[j], "*.vdf");
+                            for (int k = 0; k < vdfs.Length; k++)
+                            {
+                                AddConfigEntry(list, vdfs[k], "Steam Game Configs", appId, appNames);
                             }
                         }
                     }
@@ -474,7 +561,8 @@ namespace SCXInputBridge
             m["RIGHT_CONTROL"] = 0xA3; m["RCTRL"] = 0xA3;
             m["LEFT_ALT"] = 0xA4; m["LALT"] = 0xA4; m["ALT"] = 0xA4;
             m["RIGHT_ALT"] = 0xA5; m["RALT"] = 0xA5;
-            m["LEFT_WIN"] = 0x5B; m["LWIN"] = 0x5B; m["WINDOWS"] = 0x5B;
+            m["LEFT_WIN"] = 0x5B; m["LWIN"] = 0x5B; m["WINDOWS"] = 0x5B; m["LEFT_WINDOWS"] = 0x5B;
+            m["RIGHT_WIN"] = 0x5C; m["RWIN"] = 0x5C; m["RIGHT_WINDOWS"] = 0x5C;
             m["CAPS_LOCK"] = 0x14;
             m["MINUS"] = 0xBD; m["DASH"] = 0xBD;
             m["EQUAL"] = 0xBB; m["EQUALS"] = 0xBB;
@@ -577,7 +665,16 @@ namespace SCXInputBridge
                 if (arg == "CHANGE_PRESET" && parts.Length >= 3)
                 {
                     string pid = parts[2];
-                    string pname = presetNames.ContainsKey(pid) ? presetNames[pid] : ("Set " + pid);
+                    int oneBased;
+                    string pname = null;
+                    if (int.TryParse(pid, NumberStyles.Integer, CultureInfo.InvariantCulture, out oneBased))
+                    {
+                        string zeroBasedKey = (oneBased - 1).ToString(CultureInfo.InvariantCulture);
+                        if (presetNames.ContainsKey("idx_" + zeroBasedKey))
+                            pname = presetNames["idx_" + zeroBasedKey];
+                    }
+                    if (string.IsNullOrEmpty(pname))
+                        pname = presetNames.ContainsKey(pid) ? presetNames[pid] : ("Set " + pid);
                     target = BindingTarget.MakeActionSet(pname, false);
                     return true;
                 }
@@ -698,14 +795,31 @@ namespace SCXInputBridge
                 if (!string.IsNullOrEmpty(id)) groups[id] = gList[i];
             }
 
-            // Index preset names for change_preset bindings
+            // Parse top-level "actions" block to map internal preset keys (e.g., "Preset_1000001") to human titles ("Gamepad")
+            Dictionary<string, string> actionTitles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            VdfNode actionsNode = cm.Get("actions");
+            if (actionsNode != null && actionsNode.Children != null)
+            {
+                for (int i = 0; i < actionsNode.Children.Count; i++)
+                {
+                    VdfNode an = actionsNode.Children[i];
+                    if (!an.IsBlock) continue;
+                    string t = an.GetString("title", "");
+                    if (!string.IsNullOrEmpty(t) && !t.StartsWith("#"))
+                        actionTitles[an.Key] = t;
+                }
+            }
+
+            // Index preset names for change_preset bindings (Valve uses 1-based preset index in CHANGE_PRESET)
             List<VdfNode> pList = cm.GetAll("preset");
             Dictionary<string, string> presetNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < pList.Count; i++)
             {
                 string pid = pList[i].GetString("id", i.ToString(CultureInfo.InvariantCulture));
-                string pname = pList[i].GetString("name", "Set " + pid);
-                presetNames[pid] = pname;
+                string rawName = pList[i].GetString("name", "Set " + pid);
+                string friendly = actionTitles.ContainsKey(rawName) ? actionTitles[rawName] : rawName;
+                presetNames[pid] = friendly;
+                presetNames["idx_" + i.ToString(CultureInfo.InvariantCulture)] = friendly;
             }
 
             if (pList.Count == 0)
@@ -718,7 +832,9 @@ namespace SCXInputBridge
             for (int pi = 0; pi < pList.Count; pi++)
             {
                 VdfNode pn = pList[pi];
-                ActionSetConfig set = new ActionSetConfig(pn.GetString("name", "Default"));
+                string rawName = pn.GetString("name", "Default");
+                string friendlyName = actionTitles.ContainsKey(rawName) ? actionTitles[rawName] : rawName;
+                ActionSetConfig set = new ActionSetConfig(friendlyName);
                 VdfNode gsb = pn.Get("group_source_bindings");
                 if (gsb != null && gsb.Children != null)
                 {
@@ -776,7 +892,7 @@ namespace SCXInputBridge
                 return;
             }
 
-            if (src == "switches")
+            if (src == "switch" || src == "switches")
             {
                 if (inputs == null) return;
                 MapSwitch(set, inputs, "left_bumper", ControlSlot.L1, presetNames, res);
@@ -809,6 +925,11 @@ namespace SCXInputBridge
                     tc.Haptic = ParseHaptic(hap);
                     int edge = settings.GetInt("edge_binding_radius", -1);
                     if (edge >= 0) tc.SoftThreshold = Math.Max(0.05, Math.Min(0.95, edge / 32767.0));
+                    int thr = settings.GetInt("activation_threshold", -1);
+                    if (thr >= 0) tc.SoftThreshold = Math.Max(0.05, Math.Min(0.95, thr / 32767.0));
+                    // Handle Valve's spelling "soft_press_sytle" as well as "soft_press_style"
+                    int sps = settings.GetInt("soft_press_sytle", settings.GetInt("soft_press_style", 0));
+                    tc.ThresholdStyle = sps == 1 ? TriggerThresholdStyle.HairTrigger : TriggerThresholdStyle.Simple;
                 }
                 if (inputs != null)
                 {
@@ -873,11 +994,12 @@ namespace SCXInputBridge
                 bool isRight = (src == "right_trackpad");
                 TrackpadConfig pc = isRight ? set.RightPad : set.LeftPad;
                 pc.OutputRightStick = isRight;
-                if (mode == "absolute_mouse" || mode == "joystick_mouse") pc.Mode = PadMode.AsMouse;
+                if (mode == "absolute_mouse" || mode == "joystick_mouse" || mode == "mouse_joystick") pc.Mode = PadMode.AsMouse;
                 else if (mode == "joystick_move" || mode == "joystick_camera") pc.Mode = PadMode.AsJoystick;
                 else if (mode == "dpad") pc.Mode = PadMode.DPad;
                 else if (mode == "scrollwheel") pc.Mode = PadMode.ScrollWheel;
                 else if (mode == "four_buttons") pc.Mode = PadMode.ButtonPad;
+                else if (mode == "single_button") pc.Mode = PadMode.ButtonPad;
                 else pc.Mode = PadMode.Disabled;
 
                 if (settings != null)

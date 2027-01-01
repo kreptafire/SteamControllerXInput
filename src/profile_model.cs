@@ -1321,9 +1321,13 @@ namespace SCXInputBridge
         private readonly List<ControllerProfile> _profiles = new List<ControllerProfile>();
 
         public string ProfilesDir { get { return _dir; } }
+        public string SteamDesktopPath { get; private set; }
+        public DateTime SteamDesktopWriteUtc { get; private set; }
 
         public ProfileStore()
         {
+            SteamDesktopPath = "";
+            SteamDesktopWriteUtc = DateTime.MinValue;
             _dir = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
                 "SteamControllerXInput",
@@ -1332,14 +1336,70 @@ namespace SCXInputBridge
             Reload();
         }
 
+        private ControllerProfile LoadSteamDesktopProfile()
+        {
+            try
+            {
+                string path = SteamDiscovery.FindSteamDesktopConfigPath();
+                if (!string.IsNullOrEmpty(path) && File.Exists(path))
+                {
+                    SteamImportResult res = SteamVdfImporter.ImportFile(path);
+                    ControllerProfile p = res.Profile;
+                    p.Id = "builtin_steam_desktop";
+                    p.Name = "Steam Desktop Configuration";
+                    p.Description = "Synced live from Steam (" + Path.GetFileName(path) + ") — Desktop & Gamepad Action Sets.";
+                    p.ImportedSource = path;
+                    p.BuiltIn = true;
+                    SteamDesktopPath = path;
+                    SteamDesktopWriteUtc = File.GetLastWriteTimeUtc(path);
+                    return p;
+                }
+            }
+            catch { }
+            ControllerProfile fb = ProfilePresets.CreateDesktop();
+            fb.Id = "builtin_steam_desktop";
+            fb.Name = "Steam Desktop Configuration";
+            SteamDesktopPath = "";
+            SteamDesktopWriteUtc = DateTime.MinValue;
+            return fb;
+        }
+
+        public bool ReloadSteamDesktopIfChanged(bool force)
+        {
+            try
+            {
+                string path = SteamDiscovery.FindSteamDesktopConfigPath();
+                if (string.IsNullOrEmpty(path) || !File.Exists(path)) return false;
+                DateTime wt = File.GetLastWriteTimeUtc(path);
+                if (!force && string.Equals(path, SteamDesktopPath, StringComparison.OrdinalIgnoreCase) && wt == SteamDesktopWriteUtc)
+                    return false;
+                ControllerProfile updated = LoadSteamDesktopProfile();
+                lock (_lock)
+                {
+                    for (int i = 0; i < _profiles.Count; i++)
+                    {
+                        if (string.Equals(_profiles[i].Id, "builtin_steam_desktop", StringComparison.OrdinalIgnoreCase))
+                        {
+                            _profiles[i] = updated;
+                            return true;
+                        }
+                    }
+                    _profiles.Insert(0, updated);
+                }
+                return true;
+            }
+            catch { return false; }
+        }
+
         public void Reload()
         {
+            ControllerProfile steamDesk = LoadSteamDesktopProfile();
             lock (_lock)
             {
                 _profiles.Clear();
+                _profiles.Add(steamDesk);
                 _profiles.Add(ProfilePresets.CreateDefaultXbox());
                 _profiles.Add(ProfilePresets.CreateFpsGyro());
-                _profiles.Add(ProfilePresets.CreateDesktop());
                 _profiles.Add(ProfilePresets.CreateUdpGremlin());
 
                 try
@@ -1391,7 +1451,7 @@ namespace SCXInputBridge
 
         public ControllerProfile GetDesktopProfile()
         {
-            return GetById("builtin_desktop");
+            return GetById("builtin_steam_desktop");
         }
 
         public ControllerProfile FindByAppExe(string exeName)

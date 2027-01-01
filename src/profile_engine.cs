@@ -61,7 +61,36 @@ namespace SCXInputBridge
         private bool _rtFullLatch = false;
 
         public string ActiveSetName { get { return _activeSetName; } }
+        public int ActiveSetIndex { get { return _holdSetIdx >= 0 ? _holdSetIdx : _baseSetIdx; } }
         public bool IsCoasting { get { return _leftPad.Ball.IsCoasting || _rightPad.Ball.IsCoasting; } }
+
+        public void SelectActionSetByIndex(ControllerProfile profile, int idx)
+        {
+            if (profile == null || profile.ActionSets.Count == 0) return;
+            SyncProfile(profile);
+            if (idx < 0) idx = 0;
+            if (idx >= profile.ActionSets.Count) idx = profile.ActionSets.Count - 1;
+            _baseSetIdx = idx;
+            _holdSetIdx = -1;
+            _activeSetName = profile.ActionSets[idx].Name;
+        }
+
+        public bool SelectActionSetByName(ControllerProfile profile, string name)
+        {
+            if (profile == null || string.IsNullOrEmpty(name)) return false;
+            SyncProfile(profile);
+            for (int i = 0; i < profile.ActionSets.Count; i++)
+            {
+                if (string.Equals(profile.ActionSets[i].Name, name, StringComparison.OrdinalIgnoreCase))
+                {
+                    _baseSetIdx = i;
+                    _holdSetIdx = -1;
+                    _activeSetName = profile.ActionSets[i].Name;
+                    return true;
+                }
+            }
+            return false;
+        }
 
         private static sbyte HapticGainDb(HapticStrength s)
         {

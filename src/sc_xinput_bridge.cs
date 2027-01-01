@@ -1276,7 +1276,7 @@ namespace SCXInputBridge
             DesktopSwitch = DesktopSwitchBinding.HoldHamburger;
             DesktopSwitchHoldMs = 850;
             ShowModeToasts = true;
-            ActiveProfileId = "builtin_default";
+            ActiveProfileId = "builtin_steam_desktop";
             AutoSwitchProfiles = true;
             Load();
         }
@@ -1382,7 +1382,7 @@ namespace SCXInputBridge
         public void SetDesktopSwitch(DesktopSwitchBinding v) { lock (_lock) { DesktopSwitch = v; } Save(); }
         public void SetDesktopSwitchHoldMs(int ms) { lock (_lock) { DesktopSwitchHoldMs = Math.Max(300, Math.Min(2500, ms)); } Save(); }
         public void SetShowModeToasts(bool v) { lock (_lock) { ShowModeToasts = v; } Save(); }
-        public void SetActiveProfileId(string id) { lock (_lock) { ActiveProfileId = string.IsNullOrEmpty(id) ? "builtin_default" : id; } Save(); }
+        public void SetActiveProfileId(string id) { lock (_lock) { ActiveProfileId = string.IsNullOrEmpty(id) ? "builtin_steam_desktop" : id; } Save(); }
         public void SetAutoSwitchProfiles(bool v) { lock (_lock) { AutoSwitchProfiles = v; } Save(); }
     }
 
@@ -1883,6 +1883,40 @@ namespace SCXInputBridge
         public readonly ProfileStore Profiles = new ProfileStore();
         private readonly ProfileRuntime _profileRuntime = new ProfileRuntime();
         private volatile string _autoMatchedProfileId = null;
+
+        public string ActiveActionSetName { get { return _profileRuntime.ActiveSetName; } }
+        public int ActiveActionSetIndex { get { return _profileRuntime.ActiveSetIndex; } }
+
+        public void SelectActionSet(ControllerProfile profile, int idx)
+        {
+            _profileRuntime.SelectActionSetByIndex(profile, idx);
+        }
+
+        public void ClearAutoProfileOverride()
+        {
+            _autoMatchedProfileId = null;
+        }
+
+        private void SyncDesktopActionSet(bool desktop)
+        {
+            string effId = _autoMatchedProfileId ?? Settings.ActiveProfileId;
+            ControllerProfile p = Profiles.GetById(effId);
+            if (p != null)
+            {
+                if (!_profileRuntime.SelectActionSetByName(p, desktop ? "Desktop" : "Gamepad"))
+                {
+                    if (desktop)
+                    {
+                        ControllerProfile desk = Profiles.GetDesktopProfile();
+                        _profileRuntime.SelectActionSetByName(desk, "Desktop");
+                    }
+                    else
+                    {
+                        _profileRuntime.SelectActionSetByIndex(p, 0);
+                    }
+                }
+            }
+        }
         private readonly ViGEmX360 _pad = new ViGEmX360();
         private readonly DesktopEmulator _desktop = new DesktopEmulator();
         private readonly object _stateLock = new object();
@@ -2008,6 +2042,7 @@ namespace SCXInputBridge
         {
             bool changed = Settings.StandaloneDesktop != desktop;
             Settings.SetStandaloneDesktop(desktop);
+            SyncDesktopActionSet(desktop);
             if (changed)
             {
                 if (desktop) ZeroPad(false);
@@ -2041,6 +2076,7 @@ namespace SCXInputBridge
             _desktopActiveNow = nextDesk;
             _desktop.ReleaseAll();
             ZeroPad(true);
+            SyncDesktopActionSet(nextDesk);
             FireHaptic(new HapticEvent { Fire = true, Side = Protocol.HapticSideBoth, Cmd = Protocol.HapticCmdClick, GainDb = -6 });
             _secondFlipHapticAtMs = nowMs + 90;
             ShowModeToast(nextDesk);
@@ -2205,7 +2241,10 @@ namespace SCXInputBridge
                     if (wantYield)
                         EnqueueToast("Yielded to Steam", "Driver paused while Steam is open", Color.FromArgb(215, 140, 32));
                     else if (_hidConnected)
+                    {
+                        Profiles.ReloadSteamDesktopIfChanged(false);
                         EnqueueToast("Resumed from Steam", "Steam Controller (Xinput) active", Color.FromArgb(32, 168, 92));
+                    }
                 }
 
                 if (wantYield)
@@ -2434,10 +2473,12 @@ namespace SCXInputBridge
                         _hidConnected = true;
                         _hidPid = found.Info.Pid;
                         _lastHidPacketMs = _sw.ElapsedMilliseconds;
-                        // Always wake into Controller Mode
+                        // Always wake into Controller Mode and sync any edits made in Steam Desktop Config
+                        Profiles.ReloadSteamDesktopIfChanged(false);
                         Settings.SetStandaloneDesktop(false);
                         _desktopActiveNow = false;
                         _desktop.ReleaseAll();
+                        SyncDesktopActionSet(false);
                         if (!_steamYielded && !_pad.IsPluggedIn)
                             _pad.Connect();
                         found.SendMaintenance(true);
@@ -2652,8 +2693,15 @@ namespace SCXInputBridge
 
                 if (_desktopActiveNow)
                 {
-                    _profileRuntime.ReleaseAll();
-                    _desktop.Process(ref st, prevBtns, nowSec, nowMs, Settings, FireHaptic);
+                    ControllerProfile deskProf = Profiles.GetById(_autoMatchedProfileId ?? Settings.ActiveProfileId);
+                    bool hasDesktopSet = false;
+                    for (int si = 0; si < deskProf.ActionSets.Count; si++)
+                        if (string.Equals(deskProf.ActionSets[si].Name, "Desktop", StringComparison.OrdinalIgnoreCase))
+                            hasDesktopSet = true;
+                    if (!hasDesktopSet) deskProf = Profiles.GetDesktopProfile();
+
+                    ushort dBtns; byte dLt, dRt; short dLx, dLy, dRx, dRy;
+                    _profileRuntime.Process(deskProf, ref st, prevBtns, nowSec, nowMs, suppressXusbMask, FireHaptic, out dBtns, out dLt, out dRt, out dLx, out dLy, out dRx, out dRy);
                 }
                 else if (appFocused)
                 {
@@ -3687,7 +3735,7 @@ namespace SCXInputBridge
         private readonly ToolStripMenuItem[] _miSwitches;
         private readonly StatsForm _statsForm;
         private readonly HardwareTesterForm _testerForm;
-        private readonly ConfiguratorForm _configForm;
+        private readonly WebUiServer _webServer;
         private readonly ModeToastForm _toastForm;
         private readonly ToolStripMenuItem _subProfiles;
         private readonly ToolStripMenuItem _miAutoSwitch;
@@ -3700,9 +3748,12 @@ namespace SCXInputBridge
         {
             _engine = engine;
             _testerForm = new HardwareTesterForm(engine);
-            _configForm = new ConfiguratorForm(engine, ShowTester);
             _statsForm = new StatsForm(engine, ShowTester, ShowConfig);
             _toastForm = new ModeToastForm();
+            IntPtr _forceHandle = _statsForm.Handle;
+            if (_forceHandle == IntPtr.Zero) { }
+            _webServer = new WebUiServer(engine, MarshalOpenTester, MarshalBrowseVdf);
+            _webServer.Start();
 
             ContextMenuStrip menu = new ContextMenuStrip();
             _miStatus = new ToolStripMenuItem("Steam Controller (Xinput): Starting...") { Enabled = false };
@@ -3773,7 +3824,7 @@ namespace SCXInputBridge
             ToolStripMenuItem miStats = new ToolStripMenuItem("Live Stats & Latency...");
             ToolStripMenuItem miExit = new ToolStripMenuItem("Exit");
             miConfig.Click += (s, e) => ShowConfig();
-            miImport.Click += (s, e) => { ShowConfig(); _configForm.OpenSteamImport(); };
+            miImport.Click += (s, e) => AppWindowLauncher.OpenConfigurator("#browse");
             miTester.Click += (s, e) => ShowTester();
             miStats.Click += (s, e) => ShowStats();
             miExit.Click += (s, e) => ExitApp();
@@ -3827,12 +3878,33 @@ namespace SCXInputBridge
             UpdateTray();
         }
 
+        private void MarshalOpenTester()
+        {
+            if (_statsForm.InvokeRequired) _statsForm.BeginInvoke(new Action(ShowTester));
+            else ShowTester();
+        }
+
+        private string MarshalBrowseVdf()
+        {
+            string chosen = "";
+            Action dlgAct = delegate
+            {
+                using (OpenFileDialog ofd = new OpenFileDialog())
+                {
+                    ofd.Filter = "Steam Controller Config (*.vdf)|*.vdf|All Files (*.*)|*.*";
+                    string sr = SteamDiscovery.FindSteamRoot();
+                    if (!string.IsNullOrEmpty(sr)) ofd.InitialDirectory = sr;
+                    if (ofd.ShowDialog() == DialogResult.OK) chosen = ofd.FileName;
+                }
+            };
+            if (_statsForm.InvokeRequired) _statsForm.Invoke(dlgAct);
+            else dlgAct();
+            return chosen;
+        }
+
         private void ShowConfig()
         {
-            _configForm.ReloadProfiles(_engine.Settings.ActiveProfileId);
-            if (!_configForm.Visible) _configForm.Show();
-            _configForm.BringToFront();
-            _configForm.Activate();
+            AppWindowLauncher.OpenConfigurator("");
         }
 
         private void ShowTester()
@@ -4013,8 +4085,8 @@ namespace SCXInputBridge
         {
             _iconTimer.Stop();
             _tray.Visible = false;
+            _webServer.Dispose();
             _testerForm.Dispose();
-            _configForm.Dispose();
             _statsForm.Dispose();
             _toastForm.Dispose();
             if (_currentIcon != null) { _currentIcon.Dispose(); _currentIcon = null; }
