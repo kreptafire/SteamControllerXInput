@@ -192,16 +192,29 @@ namespace SCXInputBridge
             0x08, 0x95, 0x40, 0xB1, 0x02, 0xC0
         };
 
-        private static readonly string CachedUsbipExe = FindUsbipExe();
+        private static string _cachedUsbipExe = "";
+        private static int _lastUsbipProbeTick = 0;
+
+        private static string GetUsbipExe()
+        {
+            string cur = _cachedUsbipExe;
+            if (!string.IsNullOrEmpty(cur)) return cur;
+            int now = Environment.TickCount;
+            if (_lastUsbipProbeTick != 0 && unchecked(now - _lastUsbipProbeTick) < 5000) return "";
+            _lastUsbipProbeTick = now == 0 ? 1 : now;
+            string found = FindUsbipExe();
+            if (!string.IsNullOrEmpty(found)) _cachedUsbipExe = found;
+            return found ?? "";
+        }
 
         public static bool IsUsbipAvailable
         {
-            get { return !string.IsNullOrEmpty(CachedUsbipExe); }
+            get { return !string.IsNullOrEmpty(GetUsbipExe()); }
         }
 
         public static string UsbipExePath
         {
-            get { return CachedUsbipExe; }
+            get { return GetUsbipExe(); }
         }
 
         private static string FindUsbipExe()
@@ -475,7 +488,7 @@ namespace SCXInputBridge
         private static bool RunUsbipCommand(string args, int timeoutMs, out int parsedPort)
         {
             parsedPort = 0;
-            string exe = CachedUsbipExe;
+            string exe = UsbipExePath;
             if (string.IsNullOrEmpty(exe)) return false;
             try
             {

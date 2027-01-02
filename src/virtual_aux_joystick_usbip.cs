@@ -42,7 +42,8 @@ namespace SCXInputBridge
         private static readonly int[] WireAxisMap = new int[] { 0, 1, 2, 3, 6, 7 }; // X, Y, Z, Rx, Slider, Dial
 
         private static int _nextInstanceSlot = 0;
-        private static readonly string CachedUsbipExe = FindUsbipExe();
+        private static string _cachedUsbipExe = "";
+        private static int _lastUsbipProbeTick = 0;
 
         // 50-byte HID Report Descriptor: Generic Desktop Joystick (0x04), NO Report ID.
         // 6 x 16-bit unsigned axes (0..65535): X, Y, Z, Rx (50% center), Slider, Dial (0% rest).
@@ -128,7 +129,20 @@ namespace SCXInputBridge
         private bool _hasPushedOnce;
         private long _lastPushMs;
 
-        public static bool IsUsbipAvailable { get { return !string.IsNullOrEmpty(CachedUsbipExe); } }
+        private static string GetUsbipExe()
+        {
+            string cur = _cachedUsbipExe;
+            if (!string.IsNullOrEmpty(cur)) return cur;
+            int now = Environment.TickCount;
+            if (_lastUsbipProbeTick != 0 && unchecked(now - _lastUsbipProbeTick) < 5000) return "";
+            _lastUsbipProbeTick = now == 0 ? 1 : now;
+            string found = FindUsbipExe();
+            if (!string.IsNullOrEmpty(found)) _cachedUsbipExe = found;
+            return found ?? "";
+        }
+
+        public static bool IsUsbipAvailable { get { return !string.IsNullOrEmpty(GetUsbipExe()); } }
+        public static string UsbipExePath { get { return GetUsbipExe(); } }
         public bool IsAttached { get { return _isAttached; } }
         public int AttachedVhciPort { get { return _attachedVhciPort; } }
         public string BusId { get { return _busId; } }
@@ -476,7 +490,7 @@ namespace SCXInputBridge
         private static bool RunUsbipCommand(string args, int timeoutMs, out int parsedPort)
         {
             parsedPort = 0;
-            string exe = CachedUsbipExe;
+            string exe = UsbipExePath;
             if (string.IsNullOrEmpty(exe)) return false;
             try
             {

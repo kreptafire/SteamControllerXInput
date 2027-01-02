@@ -99,6 +99,33 @@ namespace SteamControllerXInputSetup
             }
             catch { return false; }
         }
+
+        public static bool IsUsbipInstalled()
+        {
+            string[] candidates = new string[]
+            {
+                @"C:\Program Files\USBip\usbip.exe",
+                @"C:\Program Files (x86)\USBip\usbip.exe"
+            };
+            for (int i = 0; i < candidates.Length; i++)
+            {
+                try { if (File.Exists(candidates[i])) return true; }
+                catch { }
+            }
+            try
+            {
+                string envPath = Environment.GetEnvironmentVariable("PATH") ?? "";
+                string[] parts = envPath.Split(';');
+                for (int i = 0; i < parts.Length; i++)
+                {
+                    string d = (parts[i] ?? "").Trim();
+                    if (d.Length == 0) continue;
+                    if (File.Exists(Path.Combine(d, "usbip.exe"))) return true;
+                }
+            }
+            catch { }
+            return false;
+        }
     }
 
     internal static class InstallOps
@@ -106,7 +133,7 @@ namespace SteamControllerXInputSetup
         public const string AppTitle = "Steam Controller (Xinput)";
         public const string DeckTitle = "Steam Deck (Xinput)";
         public const string DefaultX360Title = "Controller (Xbox 360 For Windows)";
-        public const string AppVersion = "1.5.14";
+        public const string AppVersion = "1.5.15";
         public const string Publisher = "kreptafire";
         public const string UninstallKeyName = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SteamControllerXInput";
         public const string OemKeyPath = @"System\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM\VID_045E&PID_02A2";
@@ -117,6 +144,8 @@ namespace SteamControllerXInputSetup
         public const string OemNativeDeckKeyPath = @"System\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM\VID_28DE&PID_1205";
         public const string ViGEmDownloadUrl = "https://github.com/nefarius/ViGEmBus/releases/download/v1.22.0/ViGEmBus_1.22.0_x64_x86_arm64.exe";
         public const string ViGEmExpectedSha256 = "89220A7865076B342892F98865F3499FB7C4CFD673159E89D352C360FD014C6A";
+        public const string UsbipDownloadUrl = "https://github.com/vadimgrn/usbip-win2/releases/download/v.0.9.8.1/USBip-0.9.8.1-x64.exe";
+        public const string UsbipExpectedSha256 = "38CAD6D4432B52D5BB9409D9AD03B72FDFFC4ADA4CD3A48FBECA1A2752A8518A";
 
         public static string MachineInstallDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Steam Controller XInput"); } }
         public static string UserInstallDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Steam Controller XInput"); } }
@@ -270,10 +299,72 @@ namespace SteamControllerXInputSetup
             }
         }
 
-        public static void RunInstall(bool machineInstall, bool autostart, bool launchAfter, string gremlinPluginDir, bool installViGEm, bool silent, Action<string> onStatus)
+        public static void DownloadAndInstallUsbip(Action<string> onStatus, bool silent)
+        {
+            if (Native.IsUsbipInstalled()) return;
+            string tmpPath = Path.Combine(Path.GetTempPath(), "USBip-0.9.8.1-x64.exe");
+            try
+            {
+                if (onStatus != null) onStatus("Downloading USBip driver v0.9.8.1...");
+                ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; // TLS 1.2 on .NET 4.0
+                using (WebClient wc = new WebClient())
+                {
+                    wc.Headers.Add("User-Agent", "SteamControllerXInput-Setup/" + AppVersion);
+                    wc.DownloadFile(UsbipDownloadUrl, tmpPath);
+                }
+
+                if (onStatus != null) onStatus("Verifying USBip SHA-256 checksum...");
+                string actualHash;
+                using (FileStream fs = File.OpenRead(tmpPath))
+                using (SHA256 sha = SHA256.Create())
+                {
+                    actualHash = BitConverter.ToString(sha.ComputeHash(fs)).Replace("-", "").ToUpperInvariant();
+                }
+                if (!string.Equals(actualHash, UsbipExpectedSha256, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("USBip download SHA-256 checksum mismatch.");
+
+                if (onStatus != null) onStatus("Installing USBip driver (Aux & Native Steam Input)...");
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = tmpPath;
+                psi.Arguments = "/VERYSILENT /NORESTART /SUPPRESSMSGBOXES";
+                psi.UseShellExecute = true;
+                if (!IsAdmin()) psi.Verb = "runas";
+                int exitCode = -1;
+                using (Process p = Process.Start(psi))
+                {
+                    if (p != null) { p.WaitForExit(); exitCode = p.ExitCode; }
+                }
+
+                for (int i = 0; i < 12; i++)
+                {
+                    if (Native.IsUsbipInstalled()) return;
+                    Thread.Sleep(250);
+                }
+
+                if (exitCode != 0 && !silent && !Native.IsUsbipInstalled())
+                {
+                    MessageBox.Show(
+                        "USBip driver (usbip-win2) did not complete automatic installation.\n\n" +
+                        "Please install USBip-0.9.8.1-x64.exe manually from:\n" +
+                        "https://github.com/vadimgrn/usbip-win2/releases/latest\n\n" +
+                        "Without it, (Aux) flight joystick and native Steam Input mode will be unavailable.",
+                        AppTitle,
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Warning);
+                }
+            }
+            finally
+            {
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            }
+        }
+
+        public static void RunInstall(bool machineInstall, bool autostart, bool launchAfter, string gremlinPluginDir, bool installViGEm, bool installUsbip, bool silent, Action<string> onStatus)
         {
             if (installViGEm && !Native.IsViGEmInstalled())
                 DownloadAndInstallViGEm(onStatus, silent);
+            if (installUsbip && !Native.IsUsbipInstalled())
+                DownloadAndInstallUsbip(onStatus, silent);
 
             if (onStatus != null) onStatus("Installing Steam Controller (Xinput)...");
             string dir = machineInstall ? MachineInstallDir : UserInstallDir;
@@ -428,6 +519,7 @@ namespace SteamControllerXInputSetup
         private readonly RadioButton _rbMachine;
         private readonly RadioButton _rbUser;
         private readonly CheckBox _chkViGEm;
+        private readonly CheckBox _chkUsbip;
         private readonly CheckBox _chkAutoStart;
         private readonly CheckBox _chkLaunch;
         private readonly CheckBox _chkGremlin;
@@ -438,7 +530,7 @@ namespace SteamControllerXInputSetup
         public SetupForm()
         {
             Text = "Steam Controller (Xinput) Setup v" + InstallOps.AppVersion;
-            ClientSize = new Size(500, 340);
+            ClientSize = new Size(500, 390);
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -455,14 +547,15 @@ namespace SteamControllerXInputSetup
                 Size = new Size(464, 24)
             });
 
+            int y = 44;
             bool vigemOk = Native.IsViGEmInstalled();
             Controls.Add(new Label
             {
                 Text = vigemOk ? "ViGEmBus Driver: Installed (Ready)" : "ViGEmBus Driver: NOT FOUND (required)",
                 ForeColor = vigemOk ? Color.FromArgb(52, 211, 118) : Color.FromArgb(245, 166, 35),
                 Font = new Font("Segoe UI", 8.8f, FontStyle.Bold),
-                Location = new Point(18, 44),
-                Size = new Size(vigemOk ? 464 : 268, 20)
+                Location = new Point(18, y),
+                Size = new Size(vigemOk ? 464 : 290, 20)
             });
 
             _chkViGEm = new CheckBox
@@ -471,7 +564,7 @@ namespace SteamControllerXInputSetup
                 Checked = !vigemOk,
                 Visible = !vigemOk,
                 ForeColor = ForeColor,
-                Location = new Point(20, 66),
+                Location = new Point(20, y + 22),
                 Size = new Size(460, 22)
             };
             Controls.Add(_chkViGEm);
@@ -482,38 +575,90 @@ namespace SteamControllerXInputSetup
                 {
                     Text = "Download manually",
                     LinkColor = Color.FromArgb(96, 188, 255),
-                    Location = new Point(290, 44),
-                    Size = new Size(190, 18),
+                    Location = new Point(312, y),
+                    Size = new Size(168, 18),
                     TextAlign = ContentAlignment.MiddleRight
                 };
                 lnk.Click += (s, e) => Process.Start("https://github.com/nefarius/ViGEmBus/releases/latest");
                 Controls.Add(lnk);
+                y += 46;
+            }
+            else
+            {
+                y += 22;
+            }
+
+            bool usbipOk = Native.IsUsbipInstalled();
+            Controls.Add(new Label
+            {
+                Text = usbipOk
+                    ? "USBip Driver (Aux & Native Steam Input): Installed (Ready)"
+                    : "USBip Driver (Aux & Native Steam Input): NOT FOUND (Aux & Steam Input)",
+                ForeColor = usbipOk ? Color.FromArgb(52, 211, 118) : Color.FromArgb(245, 166, 35),
+                Font = new Font("Segoe UI", 8.8f, FontStyle.Bold),
+                Location = new Point(18, y),
+                Size = new Size(usbipOk ? 464 : 352, 20)
+            });
+
+            _chkUsbip = new CheckBox
+            {
+                Text = "Automatically download and install USBip driver (v0.9.8.1, signed)",
+                Checked = !usbipOk,
+                Visible = !usbipOk,
+                ForeColor = ForeColor,
+                Location = new Point(20, y + 22),
+                Size = new Size(460, 22)
+            };
+            Controls.Add(_chkUsbip);
+
+            if (!usbipOk)
+            {
+                LinkLabel lnkUsbip = new LinkLabel
+                {
+                    Text = "Download manually",
+                    LinkColor = Color.FromArgb(96, 188, 255),
+                    Location = new Point(370, y),
+                    Size = new Size(110, 18),
+                    TextAlign = ContentAlignment.MiddleRight
+                };
+                lnkUsbip.Click += (s, e) => Process.Start("https://github.com/vadimgrn/usbip-win2/releases/latest");
+                Controls.Add(lnkUsbip);
+                y += 48;
+            }
+            else
+            {
+                y += 26;
             }
 
             _rbMachine = new RadioButton
             {
-                Text = "All Users — Machine Install (C:\\Program Files\\Steam Controller XInput\\)",
+                Text = "All Users - Machine Install (C:\\Program Files\\Steam Controller XInput\\)",
                 Checked = true,
                 ForeColor = ForeColor,
-                Location = new Point(20, 96),
+                Location = new Point(20, y),
                 Size = new Size(460, 22)
             };
+            y += 26;
             _rbUser = new RadioButton
             {
-                Text = "Current User Only — Local Install (%LOCALAPPDATA%\\Programs\\Steam Controller XInput\\)",
+                Text = "Current User Only - Local Install (%LOCALAPPDATA%\\Programs\\Steam Controller XInput\\)",
                 ForeColor = ForeColor,
-                Location = new Point(20, 122),
+                Location = new Point(20, y),
                 Size = new Size(460, 22)
             };
+            y += 34;
             Controls.Add(_rbMachine);
             Controls.Add(_rbUser);
 
-            _chkAutoStart = new CheckBox { Text = "Start automatically at Windows login", Checked = true, ForeColor = ForeColor, Location = new Point(20, 158), Size = new Size(400, 22) };
-            _chkLaunch = new CheckBox { Text = "Launch Steam Controller (Xinput) after install", Checked = true, ForeColor = ForeColor, Location = new Point(20, 182), Size = new Size(400, 22) };
+            _chkAutoStart = new CheckBox { Text = "Start automatically at Windows login", Checked = true, ForeColor = ForeColor, Location = new Point(20, y), Size = new Size(400, 22) };
+            y += 24;
+            _chkLaunch = new CheckBox { Text = "Launch Steam Controller (Xinput) after install", Checked = true, ForeColor = ForeColor, Location = new Point(20, y), Size = new Size(400, 22) };
+            y += 28;
             string defaultJg = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Joystick Gremlin");
-            _chkGremlin = new CheckBox { Text = "Also copy Joystick Gremlin DSU gyro plugin (dsu_gyro.py):", Checked = Directory.Exists(defaultJg), ForeColor = ForeColor, Location = new Point(20, 210), Size = new Size(455, 22) };
-            _txtGremlin = new TextBox { Text = defaultJg, Location = new Point(40, 236), Size = new Size(364, 23) };
-            Button btnBrowse = new Button { Text = "Browse...", Location = new Point(410, 235), Size = new Size(72, 25), FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(40, 48, 60), ForeColor = ForeColor };
+            _chkGremlin = new CheckBox { Text = "Also copy Joystick Gremlin DSU gyro plugin (dsu_gyro.py):", Checked = Directory.Exists(defaultJg), ForeColor = ForeColor, Location = new Point(20, y), Size = new Size(455, 22) };
+            y += 26;
+            _txtGremlin = new TextBox { Text = defaultJg, Location = new Point(40, y), Size = new Size(364, 23) };
+            Button btnBrowse = new Button { Text = "Browse...", Location = new Point(410, y - 1), Size = new Size(72, 25), FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(40, 48, 60), ForeColor = ForeColor };
             btnBrowse.Click += (s, e) =>
             {
                 using (FolderBrowserDialog fbd = new FolderBrowserDialog())
@@ -522,11 +667,12 @@ namespace SteamControllerXInputSetup
                 }
             };
             Controls.AddRange(new Control[] { _chkAutoStart, _chkLaunch, _chkGremlin, _txtGremlin, btnBrowse });
+            y += 46;
 
             _lblStatus = new Label
             {
                 Text = "",
-                Location = new Point(18, 294),
+                Location = new Point(18, y + 8),
                 Size = new Size(268, 20),
                 ForeColor = Color.FromArgb(96, 188, 255),
                 Font = new Font("Segoe UI", 8.5f)
@@ -536,7 +682,7 @@ namespace SteamControllerXInputSetup
             _btnInstall = new Button
             {
                 Text = "Install",
-                Location = new Point(292, 286),
+                Location = new Point(292, y),
                 Size = new Size(94, 32),
                 FlatStyle = FlatStyle.Flat,
                 BackColor = Color.FromArgb(32, 130, 74),
@@ -546,7 +692,7 @@ namespace SteamControllerXInputSetup
             Button btnCancel = new Button
             {
                 Text = "Cancel",
-                Location = new Point(394, 286),
+                Location = new Point(394, y),
                 Size = new Size(88, 32),
                 FlatStyle = FlatStyle.Flat,
                 BackColor = Color.FromArgb(48, 56, 68),
@@ -556,6 +702,7 @@ namespace SteamControllerXInputSetup
             _btnInstall.Click += OnInstallClick;
             Controls.Add(_btnInstall);
             Controls.Add(btnCancel);
+            ClientSize = new Size(500, y + 50);
         }
 
         private void SetStatus(string msg)
@@ -568,10 +715,15 @@ namespace SteamControllerXInputSetup
         {
             bool machine = _rbMachine.Checked;
             bool installVigem = _chkViGEm.Checked;
+            bool installUsbip = _chkUsbip.Checked;
             string gDir = _chkGremlin.Checked ? _txtGremlin.Text.Trim() : "";
             if (machine && !InstallOps.IsAdmin())
             {
-                string args = "/install-machine" + (_chkAutoStart.Checked ? "" : " /no-autostart") + (_chkLaunch.Checked ? "" : " /no-launch") + (installVigem ? " /install-vigem" : "");
+                string args = "/install-machine"
+                    + (_chkAutoStart.Checked ? "" : " /no-autostart")
+                    + (_chkLaunch.Checked ? "" : " /no-launch")
+                    + (installVigem ? " /install-vigem" : "")
+                    + (installUsbip ? " /install-usbip" : "");
                 if (!string.IsNullOrEmpty(gDir)) args += " \"/gremlin-dir=" + gDir + "\"";
                 if (InstallOps.RelaunchElevated(args))
                     Close();
@@ -580,7 +732,7 @@ namespace SteamControllerXInputSetup
             _btnInstall.Enabled = false;
             try
             {
-                InstallOps.RunInstall(machine, _chkAutoStart.Checked, _chkLaunch.Checked, gDir, installVigem, false, SetStatus);
+                InstallOps.RunInstall(machine, _chkAutoStart.Checked, _chkLaunch.Checked, gDir, installVigem, installUsbip, false, SetStatus);
                 SetStatus("Installed!");
                 MessageBox.Show(this, "Installed successfully to:\n" + (machine ? InstallOps.MachineInstallDir : InstallOps.UserInstallDir), InstallOps.AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Information);
                 Close();
@@ -599,7 +751,7 @@ namespace SteamControllerXInputSetup
         [STAThread]
         private static int Main(string[] args)
         {
-            bool machineFlag = false, userFlag = false, uninstFlag = false, silent = false, autostart = true, launch = true, installViGEm = false;
+            bool machineFlag = false, userFlag = false, uninstFlag = false, silent = false, autostart = true, launch = true, installViGEm = false, installUsbip = false;
             string gremlinDir = "";
 
             foreach (string a in args)
@@ -613,6 +765,8 @@ namespace SteamControllerXInputSetup
                 else if (low == "/no-launch") launch = false;
                 else if (low == "/install-vigem") installViGEm = true;
                 else if (low == "/no-vigem") installViGEm = false;
+                else if (low == "/install-usbip") installUsbip = true;
+                else if (low == "/no-usbip") installUsbip = false;
                 else if (low.StartsWith("/gremlin-dir=")) gremlinDir = a.Substring("/gremlin-dir=".Length).Trim('"');
             }
 
@@ -637,13 +791,18 @@ namespace SteamControllerXInputSetup
                 bool machine = machineFlag;
                 if (machine && !InstallOps.IsAdmin())
                 {
-                    string passArgs = "/install-machine" + (silent ? " /silent" : "") + (autostart ? "" : " /no-autostart") + (launch ? "" : " /no-launch") + (installViGEm ? " /install-vigem" : "");
+                    string passArgs = "/install-machine"
+                        + (silent ? " /silent" : "")
+                        + (autostart ? "" : " /no-autostart")
+                        + (launch ? "" : " /no-launch")
+                        + (installViGEm ? " /install-vigem" : "")
+                        + (installUsbip ? " /install-usbip" : "");
                     if (!string.IsNullOrEmpty(gremlinDir)) passArgs += " \"/gremlin-dir=" + gremlinDir + "\"";
                     return InstallOps.RelaunchElevated(passArgs) ? 0 : 1;
                 }
                 try
                 {
-                    InstallOps.RunInstall(machine, autostart, launch, gremlinDir, installViGEm, silent, null);
+                    InstallOps.RunInstall(machine, autostart, launch, gremlinDir, installViGEm, installUsbip, silent, null);
                     if (!silent)
                         MessageBox.Show("Installed successfully to:\n" + (machine ? InstallOps.MachineInstallDir : InstallOps.UserInstallDir), InstallOps.AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Information);
                     return 0;
