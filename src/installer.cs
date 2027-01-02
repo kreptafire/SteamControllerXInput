@@ -100,7 +100,7 @@ namespace SteamControllerXInputSetup
             catch { return false; }
         }
 
-        public static bool IsUsbipInstalled()
+        public static string FindUsbipExe()
         {
             string[] candidates = new string[]
             {
@@ -109,7 +109,7 @@ namespace SteamControllerXInputSetup
             };
             for (int i = 0; i < candidates.Length; i++)
             {
-                try { if (File.Exists(candidates[i])) return true; }
+                try { if (File.Exists(candidates[i])) return candidates[i]; }
                 catch { }
             }
             try
@@ -120,11 +120,44 @@ namespace SteamControllerXInputSetup
                 {
                     string d = (parts[i] ?? "").Trim();
                     if (d.Length == 0) continue;
-                    if (File.Exists(Path.Combine(d, "usbip.exe"))) return true;
+                    string p = Path.Combine(d, "usbip.exe");
+                    if (File.Exists(p)) return p;
                 }
             }
             catch { }
-            return false;
+            return "";
+        }
+
+        public static bool IsUsbipInstalled()
+        {
+            return !string.IsNullOrEmpty(FindUsbipExe());
+        }
+
+        public static bool IsUsbipDriverLoaded()
+        {
+            string exe = FindUsbipExe();
+            if (string.IsNullOrEmpty(exe)) return false;
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = exe;
+                psi.Arguments = "port";
+                psi.CreateNoWindow = true;
+                psi.UseShellExecute = false;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                using (Process p = Process.Start(psi))
+                {
+                    if (p == null) return false;
+                    if (!p.WaitForExit(2500))
+                    {
+                        try { p.Kill(); } catch { }
+                        return false;
+                    }
+                    return p.ExitCode == 0;
+                }
+            }
+            catch { return false; }
         }
     }
 
@@ -133,7 +166,7 @@ namespace SteamControllerXInputSetup
         public const string AppTitle = "Steam Controller (Xinput)";
         public const string DeckTitle = "Steam Deck (Xinput)";
         public const string DefaultX360Title = "Controller (Xbox 360 For Windows)";
-        public const string AppVersion = "1.5.15";
+        public const string AppVersion = "1.5.16";
         public const string Publisher = "kreptafire";
         public const string UninstallKeyName = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SteamControllerXInput";
         public const string OemKeyPath = @"System\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM\VID_045E&PID_02A2";
@@ -299,9 +332,9 @@ namespace SteamControllerXInputSetup
             }
         }
 
-        public static void DownloadAndInstallUsbip(Action<string> onStatus, bool silent)
+        public static bool DownloadAndInstallUsbip(Action<string> onStatus, bool silent)
         {
-            if (Native.IsUsbipInstalled()) return;
+            if (Native.IsUsbipInstalled()) return !Native.IsUsbipDriverLoaded();
             string tmpPath = Path.Combine(Path.GetTempPath(), "USBip-0.9.8.1-x64.exe");
             try
             {
@@ -337,7 +370,8 @@ namespace SteamControllerXInputSetup
 
                 for (int i = 0; i < 12; i++)
                 {
-                    if (Native.IsUsbipInstalled()) return;
+                    if (Native.IsUsbipInstalled())
+                        return !Native.IsUsbipDriverLoaded();
                     Thread.Sleep(250);
                 }
 
@@ -352,6 +386,7 @@ namespace SteamControllerXInputSetup
                         MessageBoxButtons.OK,
                         MessageBoxIcon.Warning);
                 }
+                return false;
             }
             finally
             {
@@ -359,12 +394,57 @@ namespace SteamControllerXInputSetup
             }
         }
 
-        public static void RunInstall(bool machineInstall, bool autostart, bool launchAfter, string gremlinPluginDir, bool installViGEm, bool installUsbip, bool silent, Action<string> onStatus)
+        public static void ShowFinishAndMaybeRestart(IWin32Window owner, string installDir, bool launchAfter, bool rebootNeeded)
         {
+            if (!rebootNeeded)
+            {
+                if (owner != null)
+                    MessageBox.Show(owner, "Installed successfully to:\n" + installDir, AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                else
+                    MessageBox.Show("Installed successfully to:\n" + installDir, AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            string msg =
+                "Installed successfully to:\n" + installDir + "\n\n" +
+                "The USBip driver (usbip-win2) requires a Windows restart before Steam Controller/Deck (Aux) and native Steam Input mode will activate.\n\n" +
+                "Restart Windows now?";
+            DialogResult dr = owner != null
+                ? MessageBox.Show(owner, msg, AppTitle, MessageBoxButtons.YesNo, MessageBoxIcon.Information)
+                : MessageBox.Show(msg, AppTitle, MessageBoxButtons.YesNo, MessageBoxIcon.Information);
+
+            if (dr == DialogResult.Yes)
+            {
+                try
+                {
+                    Process.Start(new ProcessStartInfo("shutdown.exe", "/r /t 0")
+                    {
+                        CreateNoWindow = true,
+                        UseShellExecute = false
+                    });
+                }
+                catch { }
+            }
+            else if (launchAfter)
+            {
+                try
+                {
+                    string exePath = Path.Combine(installDir, "sc_xinput_bridge.exe");
+                    if (File.Exists(exePath))
+                        Process.Start("explorer.exe", "\"" + exePath + "\"");
+                }
+                catch { }
+            }
+        }
+
+        public static void RunInstall(bool machineInstall, bool autostart, bool launchAfter, string gremlinPluginDir, bool installViGEm, bool installUsbip, bool silent, Action<string> onStatus, out bool rebootNeeded)
+        {
+            bool usbipInstalledNow = false;
             if (installViGEm && !Native.IsViGEmInstalled())
                 DownloadAndInstallViGEm(onStatus, silent);
             if (installUsbip && !Native.IsUsbipInstalled())
-                DownloadAndInstallUsbip(onStatus, silent);
+                usbipInstalledNow = DownloadAndInstallUsbip(onStatus, silent);
+            rebootNeeded = usbipInstalledNow || (Native.IsUsbipInstalled() && !Native.IsUsbipDriverLoaded());
 
             if (onStatus != null) onStatus("Installing Steam Controller (Xinput)...");
             string dir = machineInstall ? MachineInstallDir : UserInstallDir;
@@ -442,7 +522,7 @@ namespace SteamControllerXInputSetup
 
             try { Native.SHChangeNotify(0x08000000u, 0x0000u, IntPtr.Zero, IntPtr.Zero); } catch { }
 
-            if (launchAfter)
+            if (launchAfter && !(rebootNeeded && !silent))
             {
                 // Launch through explorer.exe so elevated installs still run the tray daemon at normal user integrity
                 Process.Start("explorer.exe", "\"" + exePath + "\"");
@@ -589,12 +669,15 @@ namespace SteamControllerXInputSetup
             }
 
             bool usbipOk = Native.IsUsbipInstalled();
+            bool usbipReady = usbipOk && Native.IsUsbipDriverLoaded();
             Controls.Add(new Label
             {
-                Text = usbipOk
+                Text = usbipReady
                     ? "USBip Driver (Aux & Native Steam Input): Installed (Ready)"
-                    : "USBip Driver (Aux & Native Steam Input): NOT FOUND (Aux & Steam Input)",
-                ForeColor = usbipOk ? Color.FromArgb(52, 211, 118) : Color.FromArgb(245, 166, 35),
+                    : (usbipOk
+                        ? "USBip Driver: Installed - Windows restart required"
+                        : "USBip Driver (Aux & Native Steam Input): NOT FOUND (Aux & Steam Input)"),
+                ForeColor = usbipReady ? Color.FromArgb(52, 211, 118) : Color.FromArgb(245, 166, 35),
                 Font = new Font("Segoe UI", 8.8f, FontStyle.Bold),
                 Location = new Point(18, y),
                 Size = new Size(usbipOk ? 464 : 352, 20)
@@ -732,9 +815,10 @@ namespace SteamControllerXInputSetup
             _btnInstall.Enabled = false;
             try
             {
-                InstallOps.RunInstall(machine, _chkAutoStart.Checked, _chkLaunch.Checked, gDir, installVigem, installUsbip, false, SetStatus);
-                SetStatus("Installed!");
-                MessageBox.Show(this, "Installed successfully to:\n" + (machine ? InstallOps.MachineInstallDir : InstallOps.UserInstallDir), InstallOps.AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                bool rebootNeeded;
+                InstallOps.RunInstall(machine, _chkAutoStart.Checked, _chkLaunch.Checked, gDir, installVigem, installUsbip, false, SetStatus, out rebootNeeded);
+                SetStatus(rebootNeeded ? "Restart required" : "Installed!");
+                InstallOps.ShowFinishAndMaybeRestart(this, machine ? InstallOps.MachineInstallDir : InstallOps.UserInstallDir, _chkLaunch.Checked, rebootNeeded);
                 Close();
             }
             catch (Exception ex)
@@ -802,9 +886,10 @@ namespace SteamControllerXInputSetup
                 }
                 try
                 {
-                    InstallOps.RunInstall(machine, autostart, launch, gremlinDir, installViGEm, installUsbip, silent, null);
+                    bool rebootNeeded;
+                    InstallOps.RunInstall(machine, autostart, launch, gremlinDir, installViGEm, installUsbip, silent, null, out rebootNeeded);
                     if (!silent)
-                        MessageBox.Show("Installed successfully to:\n" + (machine ? InstallOps.MachineInstallDir : InstallOps.UserInstallDir), InstallOps.AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        InstallOps.ShowFinishAndMaybeRestart(null, machine ? InstallOps.MachineInstallDir : InstallOps.UserInstallDir, launch, rebootNeeded);
                     return 0;
                 }
                 catch (Exception ex)
