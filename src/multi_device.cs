@@ -233,6 +233,50 @@ namespace SCXInputBridge
             return count;
         }
 
+        public static bool ReadMergedXInput(out ushort btns, out byte lt, out byte rt, out short lx, out short ly, out short rx, out short ry)
+        {
+            btns = 0;
+            lt = 0;
+            rt = 0;
+            lx = 0;
+            ly = 0;
+            rx = 0;
+            ry = 0;
+            bool any = false;
+            for (uint i = 0; i < 4; i++)
+            {
+                try
+                {
+                    XINPUT_STATE st;
+                    uint rc = _use910 ? XInputGetState910(i, out st) : XInputGetState14(i, out st);
+                    if (rc != 0) continue;
+                    any = true;
+                    btns |= st.Gamepad.wButtons;
+                    if (st.Gamepad.bLeftTrigger > lt) lt = st.Gamepad.bLeftTrigger;
+                    if (st.Gamepad.bRightTrigger > rt) rt = st.Gamepad.bRightTrigger;
+                    if (Math.Abs((int)st.Gamepad.sThumbLX) > Math.Abs((int)lx)) lx = st.Gamepad.sThumbLX;
+                    if (Math.Abs((int)st.Gamepad.sThumbLY) > Math.Abs((int)ly)) ly = st.Gamepad.sThumbLY;
+                    if (Math.Abs((int)st.Gamepad.sThumbRX) > Math.Abs((int)rx)) rx = st.Gamepad.sThumbRX;
+                    if (Math.Abs((int)st.Gamepad.sThumbRY) > Math.Abs((int)ry)) ry = st.Gamepad.sThumbRY;
+                }
+                catch (DllNotFoundException)
+                {
+                    if (!_use910)
+                    {
+                        _use910 = true;
+                        i--;
+                        continue;
+                    }
+                    return any;
+                }
+                catch
+                {
+                    return any;
+                }
+            }
+            return any;
+        }
+
         private static int CountPresentPaths(Guid ifaceGuid, string needle1, string needle2)
         {
             int count = 0;

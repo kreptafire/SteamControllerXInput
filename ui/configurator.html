@@ -591,7 +591,8 @@ var APP = {
   _focusStack: [],
   _gpFocusEl: null,
   _gpActive: false,
-  _activeSelectEl: null
+  _activeSelectEl: null,
+  _bootId: ''
 };
 
 function controllerSvgForType(t) {
@@ -846,6 +847,8 @@ async function boot() {
   setInterval(refreshState, 900);
   document.addEventListener('keydown', onGlobalKey);
   document.addEventListener('pointerdown', onGlobalPointerDown, true);
+  setTimeout(focusFirstInScope, 60);
+  setInterval(pollNavBackend, 50);
   requestAnimationFrame(pollGamepadNav);
 }
 
@@ -853,6 +856,8 @@ async function refreshState() {
   try {
     APP.state = await api('/api/state');
     var s = APP.state;
+    if (!APP._bootId && s.bootId) APP._bootId = s.bootId;
+    else if (APP._bootId && s.bootId && s.bootId !== APP._bootId) { location.reload(); return; }
     var devs = s.devices || [];
     if (s.pendingSelectDeviceId) {
       var target = devs.find(function(x) { return x.deviceId === s.pendingSelectDeviceId; });
@@ -1671,6 +1676,14 @@ function setGpFocus(el) {
   if (!el) return;
   APP._gpFocusEl = el;
   el.classList.add('gp-focus');
+  var ae = document.activeElement;
+  if (ae && ae !== el && ae !== document.body && ae.blur) {
+    var aeTag = (ae.tagName || '').toLowerCase();
+    var isText = (aeTag === 'textarea') || (aeTag === 'input' && (ae.type === 'text' || ae.type === 'search'));
+    if (!isText) {
+      try { ae.blur(); } catch (e) {}
+    }
+  }
   try { el.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch (e) {}
 }
 
@@ -1807,37 +1820,118 @@ var _gpPrevBtns = {};
 var _gpDirHeld = '';
 var _gpDirNextMs = 0;
 var _gpLastFrameMs = 0;
+var _navBackend = { fg: false, active: false, btns: 0, lt: 0, rt: 0, lx: 0, ly: 0, rx: 0, ry: 0, ts: 0 };
+var _navInFlight = false;
+
+function pollNavBackend() {
+  if (_navInFlight || document.visibilityState === 'hidden') return;
+  _navInFlight = true;
+  fetch('/api/nav-input', { cache: 'no-store' })
+    .then(function(r) { return r.ok ? r.json() : null; })
+    .then(function(d) {
+      if (d) {
+        _navBackend = {
+          fg: !!d.fg,
+          active: !!d.active,
+          btns: d.btns | 0,
+          lt: d.lt | 0,
+          rt: d.rt | 0,
+          lx: d.lx | 0,
+          ly: d.ly | 0,
+          rx: d.rx | 0,
+          ry: d.ry | 0,
+          ts: performance.now()
+        };
+      }
+    })
+    .catch(function() {})
+    .then(function() { _navInFlight = false; });
+}
 
 function pollGamepadNav(nowMs) {
   requestAnimationFrame(pollGamepadNav);
   var dt = _gpLastFrameMs ? Math.min(50, nowMs - _gpLastFrameMs) : 16;
   _gpLastFrameMs = nowMs;
-  if (!document.hasFocus() || APP.capturingKey) return;
-  if (!navigator.getGamepads) return;
-  var pads = navigator.getGamepads();
-  if (!pads) return;
-  var pad = null;
-  for (var i = 0; i < pads.length; i++) {
-    if (pads[i] && pads[i].connected) { pad = pads[i]; break; }
-  }
-  if (!pad) return;
+  if (APP.capturingKey || document.visibilityState === 'hidden') return;
 
-  function pressed(idx) {
-    var b = pad.buttons[idx];
-    return !!(b && (b.pressed || b.value > 0.55));
+  var beFresh = (nowMs - _navBackend.ts) < 500;
+  var allowNav = (beFresh && _navBackend.fg) || document.hasFocus();
+  if (!allowNav) return;
+
+  var up = false, dn = false, lf = false, rt = false;
+  var ryScroll = 0;
+  var btnA = false, btnB = false, btnX = false, btnY = false;
+  var btnLB = false, btnRB = false, trigLT = false, trigRT = false;
+  var hasSource = false;
+
+  // Source 1: Backend merged XInput (slots 0..3) + live Triton/Deck sessions (bypasses vJoy/Aux browser cap)
+  if (beFresh && _navBackend.active) {
+    hasSource = true;
+    var nb = _navBackend.btns;
+    if (nb & 0x0001) up = true;
+    if (nb & 0x0002) dn = true;
+    if (nb & 0x0004) lf = true;
+    if (nb & 0x0008) rt = true;
+    if (nb & 0x1000) btnA = true;
+    if (nb & 0x2000) btnB = true;
+    if (nb & 0x4000) btnX = true;
+    if (nb & 0x8000) btnY = true;
+    if (nb & 0x0100) btnLB = true;
+    if (nb & 0x0200) btnRB = true;
+    if (_navBackend.lt > 140) trigLT = true;
+    if (_navBackend.rt > 140) trigRT = true;
+    if (_navBackend.ly > 18000) up = true;
+    if (_navBackend.ly < -18000) dn = true;
+    if (_navBackend.lx < -18000) lf = true;
+    if (_navBackend.lx > 18000) rt = true;
+    if (Math.abs(_navBackend.ry) > 8200) {
+      var beRy = -(_navBackend.ry / 32768.0);
+      if (Math.abs(beRy) > Math.abs(ryScroll)) ryScroll = beRy;
+    }
   }
-  function edge(idx) {
-    var cur = pressed(idx);
-    var prev = !!_gpPrevBtns[idx];
-    _gpPrevBtns[idx] = cur;
+
+  // Source 2: Filtered browser standard gamepads (skips vJoy / 1209:DF01 / 1209:DF02 / Aux devices)
+  if (navigator.getGamepads) {
+    var pads = navigator.getGamepads();
+    if (pads) {
+      for (var i = 0; i < pads.length; i++) {
+        var pad = pads[i];
+        if (!pad || !pad.connected) continue;
+        var pid = pad.id || '';
+        if (/vjoy|1209|df01|df02|aux/i.test(pid)) continue;
+        if (pad.mapping !== 'standard' && !/xbox|xinput/i.test(pid)) continue;
+        hasSource = true;
+        function gpBtn(idx) {
+          var b = pad.buttons[idx];
+          return !!(b && (b.pressed || b.value > 0.55));
+        }
+        if (gpBtn(12) || (pad.axes[1] || 0) < -0.55) up = true;
+        if (gpBtn(13) || (pad.axes[1] || 0) > 0.55) dn = true;
+        if (gpBtn(14) || (pad.axes[0] || 0) < -0.55) lf = true;
+        if (gpBtn(15) || (pad.axes[0] || 0) > 0.55) rt = true;
+        if (gpBtn(0)) btnA = true;
+        if (gpBtn(1)) btnB = true;
+        if (gpBtn(2)) btnX = true;
+        if (gpBtn(3)) btnY = true;
+        if (gpBtn(4)) btnLB = true;
+        if (gpBtn(5)) btnRB = true;
+        if (gpBtn(6)) trigLT = true;
+        if (gpBtn(7)) trigRT = true;
+        var bry = pad.axes[3] || 0;
+        if (Math.abs(bry) > 0.25 && Math.abs(bry) > Math.abs(ryScroll)) ryScroll = bry;
+      }
+    }
+  }
+
+  if (!hasSource) return;
+
+  function edge(name, cur) {
+    var prev = !!_gpPrevBtns[name];
+    _gpPrevBtns[name] = cur;
     return cur && !prev;
   }
 
   var anyInput = false;
-  var up = pressed(12) || (pad.axes[1] || 0) < -0.55;
-  var dn = pressed(13) || (pad.axes[1] || 0) > 0.55;
-  var lf = pressed(14) || (pad.axes[0] || 0) < -0.55;
-  var rt = pressed(15) || (pad.axes[0] || 0) > 0.55;
   var dir = up ? 'up' : (dn ? 'down' : (lf ? 'left' : (rt ? 'right' : '')));
 
   if (dir) {
@@ -1854,27 +1948,26 @@ function pollGamepadNav(nowMs) {
     _gpDirHeld = '';
   }
 
-  var ry = pad.axes[3] || 0;
-  if (Math.abs(ry) > 0.25) {
+  if (Math.abs(ryScroll) > 0.25) {
     anyInput = true;
     var sc = getActiveScrollEl();
-    var px = ry * 0.72 * dt;
+    var px = ryScroll * 0.72 * dt;
     if (sc) sc.scrollTop += px;
     else window.scrollBy(0, px);
   }
 
-  if (edge(0)) { anyInput = true; activateFocused(); }
-  if (edge(1)) { anyInput = true; handleNavBack(); }
-  if (edge(4)) { anyInput = true; cycleTabs(-1); }
-  if (edge(5)) { anyInput = true; cycleTabs(1); }
-  if (edge(6)) { anyInput = true; cycleActionSets(-1); }
-  if (edge(7)) { anyInput = true; cycleActionSets(1); }
-  if (edge(2)) {
+  if (edge('A', btnA)) { anyInput = true; activateFocused(); }
+  if (edge('B', btnB)) { anyInput = true; handleNavBack(); }
+  if (edge('LB', btnLB)) { anyInput = true; cycleTabs(-1); }
+  if (edge('RB', btnRB)) { anyInput = true; cycleTabs(1); }
+  if (edge('LT', trigLT)) { anyInput = true; cycleActionSets(-1); }
+  if (edge('RT', trigRT)) { anyInput = true; cycleActionSets(1); }
+  if (edge('X', btnX)) {
     anyInput = true;
     if (document.getElementById('pickerBackdrop').classList.contains('open')) applyPickedTarget({ kind: 'None' });
     else if (!getActiveBackdrop()) openLayoutActions();
   }
-  if (edge(3)) {
+  if (edge('Y', btnY)) {
     anyInput = true;
     if (!getActiveBackdrop()) {
       if (APP.dirty) saveActiveProfile(false);

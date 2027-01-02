@@ -2714,6 +2714,75 @@ namespace SCXInputBridge
             }
         }
 
+        public string BuildNavInputJson()
+        {
+            bool fg = AppWindowLauncher.IsConfiguratorForegroundCached();
+            ushort btns;
+            byte lt, rt;
+            short lx, ly, rx, ry;
+            bool any = ExternalX360Detector.ReadMergedXInput(out btns, out lt, out rt, out lx, out ly, out rx, out ry);
+
+            long nowMs = _sw.ElapsedMilliseconds;
+            List<ControllerSession> list = new List<ControllerSession>();
+            lock (_sessionsLock)
+            {
+                foreach (KeyValuePair<string, ControllerSession> kv in _sessions)
+                    list.Add(kv.Value);
+            }
+            for (int i = 0; i < list.Count; i++)
+            {
+                ControllerSession sess = list[i];
+                bool nativeSteam = (sess.VirtualSteamInput != null && sess.VirtualSteamInput.IsAttached);
+                lock (sess.StateLock)
+                {
+                    if (!sess.HasRawState || (nowMs - sess.LastPacketMs) > 1500) continue;
+                    any = true;
+                    TritonState st = sess.LastRawState;
+                    uint b = st.Buttons;
+                    if ((b & Protocol.BtnDpadUp) != 0) btns |= Protocol.XusbDpadUp;
+                    if ((b & Protocol.BtnDpadDown) != 0) btns |= Protocol.XusbDpadDown;
+                    if ((b & Protocol.BtnDpadLeft) != 0) btns |= Protocol.XusbDpadLeft;
+                    if ((b & Protocol.BtnDpadRight) != 0) btns |= Protocol.XusbDpadRight;
+                    if ((b & Protocol.BtnView) != 0) btns |= Protocol.XusbStart;
+                    if ((b & Protocol.BtnMenu) != 0) btns |= Protocol.XusbBack;
+                    if ((b & Protocol.BtnL3) != 0) btns |= Protocol.XusbLeftThumb;
+                    if ((b & Protocol.BtnR3) != 0) btns |= Protocol.XusbRightThumb;
+                    if ((b & Protocol.BtnL1) != 0) btns |= Protocol.XusbLeftShoulder;
+                    if ((b & Protocol.BtnR1) != 0) btns |= Protocol.XusbRightShoulder;
+                    if ((b & Protocol.BtnA) != 0) btns |= Protocol.XusbA;
+                    if ((b & Protocol.BtnB) != 0) btns |= Protocol.XusbB;
+                    if ((b & Protocol.BtnX) != 0) btns |= Protocol.XusbX;
+                    if ((b & Protocol.BtnY) != 0) btns |= Protocol.XusbY;
+
+                    if (Math.Abs((int)st.Lsx) > Math.Abs((int)lx)) lx = st.Lsx;
+                    if (Math.Abs((int)st.Lsy) > Math.Abs((int)ly)) ly = st.Lsy;
+                    if (Math.Abs((int)st.Rsx) > Math.Abs((int)rx)) rx = st.Rsx;
+                    if (Math.Abs((int)st.Rsy) > Math.Abs((int)ry)) ry = st.Rsy;
+
+                    if (!(sess.DesktopActiveNow && !sess.VigemSuppressedByExternal && !nativeSteam))
+                    {
+                        byte tlt = Protocol.MapTriggerToByte(st.TrigL);
+                        byte trt = Protocol.MapTriggerToByte(st.TrigR);
+                        if (tlt > lt) lt = tlt;
+                        if (trt > rt) rt = trt;
+                    }
+                }
+            }
+
+            StringBuilder sb = new StringBuilder(128);
+            sb.Append("{\"fg\":").Append(fg ? "true" : "false");
+            sb.Append(",\"active\":").Append(any ? "true" : "false");
+            sb.Append(",\"btns\":").Append(btns);
+            sb.Append(",\"lt\":").Append(lt);
+            sb.Append(",\"rt\":").Append(rt);
+            sb.Append(",\"lx\":").Append(lx);
+            sb.Append(",\"ly\":").Append(ly);
+            sb.Append(",\"rx\":").Append(rx);
+            sb.Append(",\"ry\":").Append(ry);
+            sb.Append('}');
+            return sb.ToString();
+        }
+
         public bool TryGetRawState(out TritonState st)
         {
             ControllerSession primary = GetPrimarySession(true);
@@ -3362,6 +3431,17 @@ namespace SCXInputBridge
                 else if (sess.TapPulseTritonMask != 0)
                 {
                     sess.TapPulseTritonMask = 0;
+                }
+
+                if (desktopNow && !suppressed && !_steamYielded && AppWindowLauncher.IsConfiguratorForegroundCached())
+                {
+                    effSuppress |= Protocol.BtnA | Protocol.BtnB | Protocol.BtnX | Protocol.BtnY |
+                                   Protocol.BtnL1 | Protocol.BtnR1 |
+                                   Protocol.BtnDpadUp | Protocol.BtnDpadDown | Protocol.BtnDpadLeft | Protocol.BtnDpadRight;
+                    stForProfile.Lsx = 0;
+                    stForProfile.Lsy = 0;
+                    stForProfile.Rsx = 0;
+                    stForProfile.Rsy = 0;
                 }
 
                 ushort pb;

@@ -594,8 +594,9 @@ namespace SCXInputBridge
         private TcpListener _listener;
         private Thread _thread;
         private volatile bool _running;
-        private byte[] _htmlBytes;
-        private byte[] _icoBytes;
+        private readonly byte[] _htmlBytes;
+        private readonly byte[] _icoBytes;
+        private readonly string _bootId = DateTime.UtcNow.Ticks.ToString(CultureInfo.InvariantCulture);
         private volatile string _pendingSelectDeviceId = "";
         private volatile string _pendingSelectType = "";
 
@@ -716,6 +717,11 @@ namespace SCXInputBridge
                     if (path == "/api/state" && method == "GET")
                     {
                         WriteJson(ns, BuildStateJson());
+                        return;
+                    }
+                    if (path == "/api/nav-input" && method == "GET")
+                    {
+                        WriteJson(ns, _engine.BuildNavInputJson());
                         return;
                     }
                     if (path == "/api/profiles" && method == "GET")
@@ -1061,7 +1067,9 @@ namespace SCXInputBridge
             SettingsStore st = _engine.Settings;
             StringBuilder sb = new StringBuilder();
             sb.Append('{');
-            sb.Append("\"hidConnected\":").Append(s.HidConnected ? "true" : "false");
+            sb.Append("\"bootId\":").Append(MiniJson.Esc(_bootId));
+            sb.Append(",\"uiFocused\":").Append(AppWindowLauncher.IsConfiguratorForegroundCached() ? "true" : "false");
+            sb.Append(",\"hidConnected\":").Append(s.HidConnected ? "true" : "false");
             sb.Append(",\"hidPidLabel\":").Append(MiniJson.Esc(Protocol.PidLabel(s.HidPid)));
             sb.Append(",\"batteryPct\":").Append(s.BatteryPct);
             sb.Append(",\"vigemPlugged\":").Append(s.VigemPlugged ? "true" : "false");
@@ -1249,7 +1257,71 @@ namespace SCXInputBridge
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool SetForegroundWindow(IntPtr hWnd);
 
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool BringWindowToTop(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool PostMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
         private const int SW_RESTORE = 9;
+        private const byte VK_MENU = 0x12;
+        private const uint KEYEVENTF_KEYUP = 0x0002;
+        private const uint WM_CLOSE = 0x0010;
+        private const string ConfiguratorTitleMatch = "Steam Controller (Xinput) — Configurator";
+
+        private static readonly object _fgLock = new object();
+        private static long _fgCacheTicks = 0;
+        private static bool _fgCacheVal = false;
+
+        public static bool IsConfiguratorForeground()
+        {
+            try
+            {
+                IntPtr fg = Native.GetForegroundWindow();
+                if (fg == IntPtr.Zero) return false;
+                StringBuilder sb = new StringBuilder(256);
+                int len = GetWindowTextW(fg, sb, sb.Capacity);
+                if (len <= 0) return false;
+                return sb.ToString().IndexOf(ConfiguratorTitleMatch, StringComparison.OrdinalIgnoreCase) >= 0;
+            }
+            catch { return false; }
+        }
+
+        public static bool IsConfiguratorForegroundCached()
+        {
+            long nowTicks = DateTime.UtcNow.Ticks;
+            lock (_fgLock)
+            {
+                if (_fgCacheTicks != 0 && (nowTicks - _fgCacheTicks) < (90L * 10000L))
+                    return _fgCacheVal;
+                _fgCacheVal = IsConfiguratorForeground();
+                _fgCacheTicks = nowTicks;
+                return _fgCacheVal;
+            }
+        }
+
+        public static void CloseConfiguratorWindows()
+        {
+            try
+            {
+                EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
+                {
+                    if (!IsWindowVisible(hWnd)) return true;
+                    StringBuilder sb = new StringBuilder(256);
+                    int len = GetWindowTextW(hWnd, sb, sb.Capacity);
+                    if (len <= 0) return true;
+                    if (sb.ToString().IndexOf(ConfiguratorTitleMatch, StringComparison.OrdinalIgnoreCase) >= 0)
+                        PostMessageW(hWnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch { }
+        }
 
         private static bool FocusExistingWindow()
         {
@@ -1261,9 +1333,11 @@ namespace SCXInputBridge
                 int len = GetWindowTextW(hWnd, sb, sb.Capacity);
                 if (len <= 0) return true;
                 string title = sb.ToString();
-                if (title.IndexOf("Steam Controller (Xinput) — Configurator", StringComparison.OrdinalIgnoreCase) >= 0)
+                if (title.IndexOf(ConfiguratorTitleMatch, StringComparison.OrdinalIgnoreCase) >= 0)
                 {
                     Native.ShowWindow(hWnd, SW_RESTORE);
+                    try { keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, UIntPtr.Zero); } catch { }
+                    BringWindowToTop(hWnd);
                     SetForegroundWindow(hWnd);
                     found = true;
                     return false;
@@ -1279,7 +1353,7 @@ namespace SCXInputBridge
             if ((string.IsNullOrEmpty(h) || h.StartsWith("#device=", StringComparison.OrdinalIgnoreCase) || h.StartsWith("#type=", StringComparison.OrdinalIgnoreCase)) && FocusExistingWindow())
                 return;
 
-            string url = "http://127.0.0.1:" + WebUiServer.Port + "/" + h;
+            string url = "http://127.0.0.1:" + WebUiServer.Port + "/?v=" + DateTime.UtcNow.Ticks.ToString(CultureInfo.InvariantCulture) + h;
             string uiData = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "SteamControllerXInput",
