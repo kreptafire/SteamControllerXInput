@@ -1114,6 +1114,12 @@ namespace SCXInputBridge
             string pendingDeckName;
             _engine.DeckPairing.HasPendingRequest(out pendingDeckName);
             sb.Append(",\"externalX360Detected\":").Append(_engine.IsExternalX360Detected ? "true" : "false");
+            sb.Append(",\"streamingSessionActive\":").Append(_engine.IsStreamingSessionActive ? "true" : "false");
+            sb.Append(",\"touchRx\":").Append(_engine.TouchRxCount);
+            sb.Append(",\"touchOk\":").Append(_engine.RemoteTouch.InjectOkCount);
+            sb.Append(",\"touchFail\":").Append(_engine.RemoteTouch.InjectFailCount);
+            sb.Append(",\"touchLastErr\":").Append(_engine.RemoteTouch.LastWin32Error);
+            sb.Append(",\"touchDisplay\":").Append(MiniJson.Esc(_engine.RemoteTouch.TargetDisplaySummary ?? ""));
             sb.Append(",\"deckGremlinConnected\":").Append(_engine.IsDeckGremlinConnected ? "true" : "false");
             sb.Append(",\"pairedCount\":").Append(_engine.DeckPairing.ListPaired().Length);
             sb.Append(",\"pendingDeckName\":").Append(MiniJson.Esc(pendingDeckName ?? ""));

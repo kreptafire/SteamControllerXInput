@@ -34,6 +34,7 @@ namespace SCXInputBridge
         private const uint PointerFlagUpdate = 0x00020000;
         private const uint PointerFlagUp = 0x00040000;
         private const uint TouchMaskContactArea = 0x00000001;
+        private const uint TouchMaskOrientation = 0x00000002;
         private const uint TouchMaskPressure = 0x00000004;
         private const byte TouchFlagClearAll = 0x02;
         private const long IdleWatchdogMs = 250;
@@ -170,11 +171,18 @@ namespace SCXInputBridge
         private bool _dpiContextSupported = true;
         private int _consecutiveFailures = 0;
         private long _lastReinitMs = -1000;
+        private long _injectOkCount = 0;
+        private long _injectFailCount = 0;
+        private int _lastWin32Error = 0;
         private long _lastPacketMs = 0;
         private long _lastDisplayScanMs = -DisplayCacheMs;
         private StreamDisplayBounds _cachedDisplay;
         private bool _hasCachedDisplay = false;
         private int _activeCount = 0;
+
+        public long InjectOkCount { get { lock (_touchLock) return _injectOkCount; } }
+        public long InjectFailCount { get { lock (_touchLock) return _injectFailCount; } }
+        public int LastWin32Error { get { lock (_touchLock) return _lastWin32Error; } }
 
         public int ActiveCount
         {
@@ -210,12 +218,6 @@ namespace SCXInputBridge
         private bool InjectBatchLocked(List<POINTER_TOUCH_INFO> batch, long nowMs)
         {
             if (batch == null || batch.Count == 0) return true;
-            if (!EnsureInitializedLocked())
-            {
-                _consecutiveFailures++;
-                return false;
-            }
-            POINTER_TOUCH_INFO[] arr = batch.ToArray();
             IntPtr prevDpi = IntPtr.Zero;
             if (_dpiContextSupported)
             {
@@ -229,16 +231,27 @@ namespace SCXInputBridge
                     prevDpi = IntPtr.Zero;
                 }
             }
-            bool ok = false;
             try
             {
-                ok = InjectTouchInput((uint)arr.Length, arr);
+                if (!EnsureInitializedLocked())
+                {
+                    _lastWin32Error = Marshal.GetLastWin32Error();
+                    _injectFailCount++;
+                    _consecutiveFailures++;
+                    return false;
+                }
+                POINTER_TOUCH_INFO[] arr = batch.ToArray();
+                bool ok = InjectTouchInput((uint)arr.Length, arr);
                 if (ok)
                 {
+                    _injectOkCount++;
                     _consecutiveFailures = 0;
+                    _lastWin32Error = 0;
                     return true;
                 }
 
+                _lastWin32Error = Marshal.GetLastWin32Error();
+                _injectFailCount++;
                 _consecutiveFailures++;
                 _hasCachedDisplay = false;
                 _lastDisplayScanMs = -DisplayCacheMs;
@@ -261,15 +274,19 @@ namespace SCXInputBridge
                         ok = InjectTouchInput((uint)arr.Length, arr);
                         if (ok)
                         {
+                            _injectOkCount++;
                             _consecutiveFailures = 0;
+                            _lastWin32Error = 0;
                             return true;
                         }
+                        _lastWin32Error = Marshal.GetLastWin32Error();
                     }
                 }
                 return false;
             }
             catch
             {
+                _injectFailCount++;
                 _consecutiveFailures++;
                 return false;
             }
@@ -418,17 +435,18 @@ namespace SCXInputBridge
             ti.pointerInfo.pointerFlags = flags;
             ti.pointerInfo.ptPixelLocation.X = px;
             ti.pointerInfo.ptPixelLocation.Y = py;
-            ti.pointerInfo.ptPixelLocationRaw.X = px;
-            ti.pointerInfo.ptPixelLocationRaw.Y = py;
-            ti.touchFlags = 0;
-            ti.touchMask = TouchMaskContactArea | TouchMaskPressure;
-            ti.rcContact.Left = px - radius;
-            ti.rcContact.Top = py - radius;
-            ti.rcContact.Right = px + radius;
-            ti.rcContact.Bottom = py + radius;
-            ti.rcContactRaw = ti.rcContact;
-            ti.orientation = 90;
-            ti.pressure = pressure;
+            // NOTE: ptPixelLocationRaw and rcContactRaw MUST stay zero for Win32 InjectTouchInput (otherwise ERROR_INVALID_PARAMETER=87).
+            if ((flags & PointerFlagUp) == 0)
+            {
+                ti.touchFlags = 0;
+                ti.touchMask = TouchMaskContactArea | TouchMaskOrientation | TouchMaskPressure;
+                ti.rcContact.Left = px - radius;
+                ti.rcContact.Top = py - radius;
+                ti.rcContact.Right = px + radius;
+                ti.rcContact.Bottom = py + radius;
+                ti.orientation = 90;
+                ti.pressure = pressure;
+            }
             return ti;
         }
 

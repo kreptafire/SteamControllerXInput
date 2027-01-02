@@ -2189,6 +2189,11 @@ namespace SCXInputBridge
         private volatile bool _externalX360Detected = false;
         private volatile bool _streamingSessionActive = false;
         private readonly RemoteTouchInjector _remoteTouch = new RemoteTouchInjector();
+        private long _touchRxCount = 0;
+
+        public bool IsStreamingSessionActive { get { return _streamingSessionActive; } }
+        public long TouchRxCount { get { return Interlocked.Read(ref _touchRxCount); } }
+        public RemoteTouchInjector RemoteTouch { get { return _remoteTouch; } }
         private readonly SteamActiveProfileMonitor _steamProfileMonitor = new SteamActiveProfileMonitor();
         private readonly CemuhookDsuServer _dsuServer = new CemuhookDsuServer();
 
@@ -4198,6 +4203,7 @@ namespace SCXInputBridge
                             continue;
                         }
                         if (!_streamingSessionActive) continue;
+                        Interlocked.Increment(ref _touchRxCount);
                         _remoteTouch.ProcessTouchPacket(data, nowMs);
                     }
                     else if (magic == Protocol.MagicDeckBye && data.Length >= 8)
