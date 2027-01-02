@@ -2119,7 +2119,7 @@ namespace SCXInputBridge
         private const int MaintIntervalMs = 2500;
         private const int StatusHeartbeatMs = 200;
         private const int HidScanIntervalMs = 1500;
-        private const int ExternalDetectIntervalMs = 1000;
+        private const int ExternalDetectIntervalMs = 400;
 
         private sealed class ConsumerBus
         {
@@ -2328,6 +2328,19 @@ namespace SCXInputBridge
                 aux = sess.AuxJoystick;
             }
             aux.EnsureAttached();
+        }
+
+        private void DetachSessionAux(ControllerSession sess)
+        {
+            if (sess == null) return;
+            VirtualAuxHidUsbipDevice aux;
+            lock (sess.StateLock)
+            {
+                aux = sess.AuxJoystick;
+                sess.LastAuxButtons = 0UL;
+                sess.SteamFilterSummary = "Waiting for stream";
+            }
+            if (aux != null) aux.EnsureDetached();
         }
 
         private void PushSessionAuxFromRuntime(ControllerSession sess, long nowMs, string filterSummary)
@@ -3171,7 +3184,16 @@ namespace SCXInputBridge
             ControllerSession primary = GetPrimarySession(false);
             bool isPrimary = (primary == sess);
 
-            // Always keep the generic Aux HID Flight Joystick attached while controller is connected
+            // Streaming-mode remote Deck: only attach Aux / stream DSU when the external X360 ViGEm controller is actually present
+            if (isRemoteDeck && sess.ExternalFlagFromRemote && !_externalX360Detected)
+            {
+                DetachSessionAux(sess);
+                sess.ZeroPad(true);
+                sess.Desktop.ReleaseAll();
+                return;
+            }
+
+            // Always keep the generic Aux HID Flight Joystick attached while controller is connected (or stream active)
             EnsureSessionAuxAttached(sess);
 
             // Feed built-in Cemuhook DSU v1001 Motion Server (zero-alloc when no client subscribed)
@@ -3860,6 +3882,7 @@ namespace SCXInputBridge
                         bool extSup = (sess != null && sess.VigemSuppressedByExternal) ||
                                       Settings.RemoteDeckViGEmMode == RemoteViGEmMode.Never;
                         if (extSup) replyFlags |= DeckPairingManager.ReplyFlagExternalX360Suppressed;
+                        if (_externalX360Detected) replyFlags |= DeckPairingManager.ReplyFlagExternalX360Present;
                         if (_steamYielded && Settings.RemoteDeckViGEmMode != RemoteViGEmMode.Never && VirtualSteamDeckUsbipDevice.IsUsbipAvailable)
                             replyFlags |= DeckPairingManager.ReplyFlagWantRawNeptune;
 
@@ -3898,6 +3921,7 @@ namespace SCXInputBridge
                             ack[8] = 0;
                             ack[9] = 0;
                             ack[10] = (byte)(DeckPairingManager.ReplyFlagPinRequired | DeckPairingManager.ReplyFlagIsPaired |
+                                (_externalX360Detected ? DeckPairingManager.ReplyFlagExternalX360Present : 0) |
                                 ((_steamYielded && Settings.RemoteDeckViGEmMode != RemoteViGEmMode.Never && VirtualSteamDeckUsbipDevice.IsUsbipAvailable) ? DeckPairingManager.ReplyFlagWantRawNeptune : 0));
                             ack[11] = 2;
                             byte[] hostBytes = Encoding.UTF8.GetBytes(Environment.MachineName ?? "PC");
@@ -3990,6 +4014,7 @@ namespace SCXInputBridge
                             }
                             continue;
                         }
+                        if (!_externalX360Detected) continue;
                         _remoteTouch.ProcessTouchPacket(data, nowMs);
                     }
                     else if (magic == Protocol.MagicDeckBye && data.Length >= 8)
@@ -4007,7 +4032,7 @@ namespace SCXInputBridge
                         }
                         if (gone != null)
                         {
-                            _remoteTouch.ReleaseAllContacts();
+                            _remoteTouch.ResetForReconnect();
                             EnqueueToast(gone.DisplayName + " Disconnected", "Virtual controller removed", Color.FromArgb(148, 163, 184));
                             gone.Dispose();
                         }
@@ -4168,15 +4193,45 @@ namespace SCXInputBridge
                 {
                     lastExtDetectMs = nowMs;
                     int our028e = 0;
+                    int ourTotalViGEm = 0;
+                    List<ControllerSession> remoteToDetach = null;
                     lock (_sessionsLock)
                     {
                         foreach (KeyValuePair<string, ControllerSession> kv in _sessions)
                         {
-                            if (kv.Value.Pad.IsPluggedIn && kv.Value.Pad.ProductId == ViGEmX360.PidXbox360Default)
-                                our028e++;
+                            if (kv.Value.Pad.IsPluggedIn)
+                            {
+                                ourTotalViGEm++;
+                                if (kv.Value.Pad.ProductId == ViGEmX360.PidXbox360Default)
+                                    our028e++;
+                            }
                         }
                     }
-                    _externalX360Detected = ExternalX360Detector.IsExternalVirtualX360Present(our028e);
+                    bool prevExt = _externalX360Detected;
+                    bool nowExt = ExternalX360Detector.IsExternalVirtualX360Present(our028e, ourTotalViGEm);
+                    _externalX360Detected = nowExt;
+                    if (prevExt != nowExt)
+                    {
+                        _remoteTouch.ResetForReconnect();
+                        if (!nowExt)
+                        {
+                            remoteToDetach = new List<ControllerSession>();
+                            lock (_sessionsLock)
+                            {
+                                foreach (KeyValuePair<string, ControllerSession> kv in _sessions)
+                                {
+                                    bool isExtRemote = false;
+                                    lock (kv.Value.StateLock)
+                                    {
+                                        isExtRemote = (kv.Value.Transport == DeviceTransport.RemoteUdp && kv.Value.ExternalFlagFromRemote);
+                                    }
+                                    if (isExtRemote) remoteToDetach.Add(kv.Value);
+                                }
+                            }
+                            for (int di = 0; di < remoteToDetach.Count; di++)
+                                DetachSessionAux(remoteToDetach[di]);
+                        }
+                    }
                 }
 
                 // Foreground app name + Steam active profile refresh once per tick

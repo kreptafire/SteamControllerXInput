@@ -161,10 +161,13 @@ namespace SCXInputBridge
             public int LastRadius;
         }
 
+        private const int ReinitCooldownMs = 500;
         private readonly object _touchLock = new object();
         private readonly ActiveContactState[] _contacts = new ActiveContactState[MaxSlots];
         private bool _initialized = false;
         private bool _dpiContextSupported = true;
+        private int _consecutiveFailures = 0;
+        private long _lastReinitMs = -1000;
         private long _lastPacketMs = 0;
         private long _lastDisplayScanMs = -DisplayCacheMs;
         private StreamDisplayBounds _cachedDisplay;
@@ -202,10 +205,14 @@ namespace SCXInputBridge
             return _initialized;
         }
 
-        private void InjectBatchLocked(List<POINTER_TOUCH_INFO> batch)
+        private bool InjectBatchLocked(List<POINTER_TOUCH_INFO> batch, long nowMs)
         {
-            if (batch == null || batch.Count == 0) return;
-            if (!EnsureInitializedLocked()) return;
+            if (batch == null || batch.Count == 0) return true;
+            if (!EnsureInitializedLocked())
+            {
+                _consecutiveFailures++;
+                return false;
+            }
             POINTER_TOUCH_INFO[] arr = batch.ToArray();
             IntPtr prevDpi = IntPtr.Zero;
             if (_dpiContextSupported)
@@ -220,13 +227,49 @@ namespace SCXInputBridge
                     prevDpi = IntPtr.Zero;
                 }
             }
+            bool ok = false;
             try
             {
-                InjectTouchInput((uint)arr.Length, arr);
+                ok = InjectTouchInput((uint)arr.Length, arr);
+                if (ok)
+                {
+                    _consecutiveFailures = 0;
+                    return true;
+                }
+
+                _consecutiveFailures++;
+                _hasCachedDisplay = false;
+                _lastDisplayScanMs = -DisplayCacheMs;
+
+                if ((nowMs - _lastReinitMs) >= ReinitCooldownMs)
+                {
+                    _lastReinitMs = nowMs;
+                    _initialized = false;
+                    if (EnsureInitializedLocked())
+                    {
+                        // Retry once with UPDATE converted to DOWN so Windows creates fresh contacts
+                        for (int i = 0; i < arr.Length; i++)
+                        {
+                            if ((arr[i].pointerInfo.pointerFlags & PointerFlagUpdate) != 0)
+                            {
+                                arr[i].pointerInfo.pointerFlags =
+                                    (arr[i].pointerInfo.pointerFlags & ~PointerFlagUpdate) | PointerFlagDown;
+                            }
+                        }
+                        ok = InjectTouchInput((uint)arr.Length, arr);
+                        if (ok)
+                        {
+                            _consecutiveFailures = 0;
+                            return true;
+                        }
+                    }
+                }
+                return false;
             }
             catch
             {
-                // swallow transient injection rejection
+                _consecutiveFailures++;
+                return false;
             }
             finally
             {
@@ -387,7 +430,14 @@ namespace SCXInputBridge
             return ti;
         }
 
-        private void ReleaseAllContactsLocked()
+        private void ClearContactStateLocked()
+        {
+            for (int i = 0; i < MaxSlots; i++)
+                _contacts[i].Down = false;
+            _activeCount = 0;
+        }
+
+        private void ReleaseAllContactsLocked(long nowMs)
         {
             List<POINTER_TOUCH_INFO> batch = new List<POINTER_TOUCH_INFO>();
             for (int i = 0; i < MaxSlots; i++)
@@ -406,14 +456,27 @@ namespace SCXInputBridge
             }
             _activeCount = 0;
             if (batch.Count > 0)
-                InjectBatchLocked(batch);
+                InjectBatchLocked(batch, nowMs);
         }
 
         public void ReleaseAllContacts()
         {
             lock (_touchLock)
             {
-                ReleaseAllContactsLocked();
+                ReleaseAllContactsLocked(Environment.TickCount);
+            }
+        }
+
+        public void ResetForReconnect()
+        {
+            lock (_touchLock)
+            {
+                ReleaseAllContactsLocked(Environment.TickCount);
+                ClearContactStateLocked();
+                _hasCachedDisplay = false;
+                _lastDisplayScanMs = -DisplayCacheMs;
+                _initialized = false;
+                _consecutiveFailures = 0;
             }
         }
 
@@ -422,7 +485,7 @@ namespace SCXInputBridge
             lock (_touchLock)
             {
                 if (_activeCount > 0 && (nowMs - _lastPacketMs) >= IdleWatchdogMs)
-                    ReleaseAllContactsLocked();
+                    ReleaseAllContactsLocked(nowMs);
             }
         }
 
@@ -435,7 +498,7 @@ namespace SCXInputBridge
                 byte flags = data[5];
                 if ((flags & TouchFlagClearAll) != 0)
                 {
-                    ReleaseAllContactsLocked();
+                    ReleaseAllContactsLocked(nowMs);
                     return;
                 }
 
@@ -498,7 +561,10 @@ namespace SCXInputBridge
 
                 _activeCount = countDown;
                 if (batch.Count > 0)
-                    InjectBatchLocked(batch);
+                {
+                    if (!InjectBatchLocked(batch, nowMs))
+                        ClearContactStateLocked();
+                }
             }
         }
     }

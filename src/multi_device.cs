@@ -326,13 +326,23 @@ namespace SCXInputBridge
         // is already exposing a virtual Xbox 360 / Steam Virtual Gamepad beyond our own plugged ViGEm targets.
         public static bool IsExternalVirtualX360Present(int ourPlugged028ECount)
         {
+            return IsExternalVirtualX360Present(ourPlugged028ECount, ourPlugged028ECount);
+        }
+
+        public static bool IsExternalVirtualX360Present(int ourPlugged028ECount, int ourTotalPluggedViGEmCount)
+        {
             try
             {
-                int present028E = CountPresentPaths(GUID_DEVINTERFACE_USB_DEVICE, "vid_045e&pid_028e", null);
-                if (present028E > ourPlugged028ECount) return true;
+                int present028EUsb = CountPresentPaths(GUID_DEVINTERFACE_USB_DEVICE, "vid_045e&pid_028e", null);
+                if (present028EUsb > ourPlugged028ECount) return true;
 
-                int presentSteamVirt = CountPresentPaths(GUID_DEVINTERFACE_HID, "vid_28de&pid_11ff", "syntheticgamepad");
+                int present028EHid = CountPresentPaths(GUID_DEVINTERFACE_HID, "vid_045e&pid_028e", null);
+                if (present028EHid > ourPlugged028ECount) return true;
+
+                int presentSteamVirt = CountPresentPaths(GUID_DEVINTERFACE_HID, "vid_28de&pid_11ff", null);
                 if (presentSteamVirt > 0) return true;
+
+                if (CountXInputSlots() > ourTotalPluggedViGEmCount) return true;
             }
             catch { }
             return false;

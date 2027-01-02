@@ -49,6 +49,7 @@ namespace SCXInputBridge
         public const byte ReplyFlagExternalX360Suppressed = 0x02;
         public const byte ReplyFlagIsPaired = 0x04;
         public const byte ReplyFlagWantRawNeptune = 0x08;
+        public const byte ReplyFlagExternalX360Present = 0x10;
 
         public const uint UnpairedReasonNotPaired = 1;
         public const uint UnpairedReasonInvalidMac = 2;
