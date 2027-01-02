@@ -166,6 +166,7 @@ namespace SCXInputBridge
         {
             WriteOemName(@"System\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM\VID_1209&PID_DF02", "Steam Controller (Aux)");
             WriteOemName(@"System\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM\VID_1209&PID_DF01", "Steam Deck (Aux)");
+            WriteOemName(@"System\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM\VID_28DE&PID_1205", "Steam Deck");
         }
 
         private static void WriteOemName(string subKey, string label)

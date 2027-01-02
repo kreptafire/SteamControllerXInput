@@ -1070,7 +1070,7 @@ namespace SCXInputBridge
             sb.Append(",\"steamYielded\":").Append(s.SteamYielded ? "true" : "false");
             sb.Append(",\"desktopActiveNow\":").Append(s.DesktopActiveNow ? "true" : "false");
             sb.Append(",\"appFocused\":").Append(s.AppFocused ? "true" : "false");
-            sb.Append(",\"activeProfileId\":").Append(MiniJson.Esc(st.ActiveProfileId));
+            sb.Append(",\"activeProfileId\":").Append(MiniJson.Esc(!string.IsNullOrEmpty(s.ActiveProfileId) ? s.ActiveProfileId : st.ActiveProfileId));
             sb.Append(",\"activeProfileName\":").Append(MiniJson.Esc(s.ActiveProfileName ?? ""));
             sb.Append(",\"activeActionSetName\":").Append(MiniJson.Esc(s.ActiveActionSetName ?? ""));
             sb.Append(",\"activeActionSetIndex\":").Append(_engine.ActiveActionSetIndex);

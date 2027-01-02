@@ -1065,8 +1065,10 @@ namespace SCXInputBridge
     internal sealed class ViGEmX360 : IDisposable
     {
         public const ushort VidMicrosoft = 0x045E;
-        public const ushort PidSteamController = 0x028E;
+        public const ushort PidXbox360Default = 0x028E;
+        public const ushort PidSteamController = 0x02A2;
         public const ushort PidSteamDeck = 0x02A1;
+        public const string DefaultXbox360Name = "Controller (Xbox 360 For Windows)";
         public const string FriendlyControllerName = "Steam Controller (Xinput)";
         public const string FriendlyDeckName = "Steam Deck (Xinput)";
 
@@ -1113,8 +1115,9 @@ namespace SCXInputBridge
 
         public static void EnsureControllerLabel()
         {
-            WriteOemName(@"System\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM\VID_045E&PID_028E", FriendlyControllerName);
+            WriteOemName(@"System\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM\VID_045E&PID_02A2", FriendlyControllerName);
             WriteOemName(@"System\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM\VID_045E&PID_02A1", FriendlyDeckName);
+            WriteOemName(@"System\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM\VID_045E&PID_028E", DefaultXbox360Name);
             VirtualAuxHidUsbipDevice.EnsureOemLabels();
         }
 
@@ -2075,6 +2078,7 @@ namespace SCXInputBridge
         public bool GremlinConnected;
         public bool AppFocused;
         public byte GremlinMode;
+        public string ActiveProfileId;
         public string ActiveProfileName;
         public string ActiveActionSetName;
         public ushort OutButtons;
@@ -2884,6 +2888,7 @@ namespace SCXInputBridge
                     s.OutRy = primary.OutRy;
                     s.HidHz = primary.HidHz;
                     string effId = primary.AutoMatchedProfileId ?? Settings.GetProfileForDevice(primary.DeviceId, primary.ControllerType);
+                    s.ActiveProfileId = effId;
                     s.ActiveProfileName = primary.DesktopActiveNow ? "Desktop (Steam Default)" : Profiles.GetById(effId).Name;
                     s.ActiveActionSetName = primary.Runtime.ActiveSetName;
                 }
@@ -2892,6 +2897,7 @@ namespace SCXInputBridge
             {
                 s.BatteryPct = 255;
                 s.StandaloneDesktop = Settings.StandaloneDesktop;
+                s.ActiveProfileId = Settings.ActiveProfileId;
                 s.ActiveProfileName = Profiles.GetById(Settings.ActiveProfileId).Name;
                 s.ActiveActionSetName = "Default";
             }
@@ -4086,7 +4092,7 @@ namespace SCXInputBridge
                     {
                         foreach (KeyValuePair<string, ControllerSession> kv in _sessions)
                         {
-                            if (kv.Value.Pad.IsPluggedIn && kv.Value.Pad.ProductId == ViGEmX360.PidSteamController)
+                            if (kv.Value.Pad.IsPluggedIn && kv.Value.Pad.ProductId == ViGEmX360.PidXbox360Default)
                                 our028e++;
                         }
                     }
@@ -4740,7 +4746,7 @@ namespace SCXInputBridge
             stats.VigemPlugged = _curVigem;
             stats.VigemSerial = _curSerial;
             if (!string.IsNullOrEmpty(_curDeviceLabel))
-                stats.ActiveProfileName = _curDeviceLabel + (_curSuppressed ? " (UDP Only)" : "");
+                stats.ActiveProfileName = _curDeviceLabel + (_curSuppressed ? " (Streaming Aux)" : "");
 
             // Left / Center / Right cards
             DrawCard(g, new RectangleF(4, 4, 272, 488), "LEFT SIDE");
@@ -5178,7 +5184,9 @@ namespace SCXInputBridge
             _chkToasts.Checked = _engine.Settings.ShowModeToasts;
             _updatingUi = false;
 
-            _lblHeader.Text = "Steam Controller (Xinput) — Switch: " + SwitchMeta.Label(curSw);
+            _lblHeader.Text = ((s.DeckConnected && s.ConnectedDeviceCount == 1)
+                ? (s.DeckVigemSuppressed ? "Steam Deck (Streaming Aux) — Switch: " : "Steam Deck (Xinput) — Switch: ")
+                : "Steam Controller (Xinput) — Switch: ") + SwitchMeta.Label(curSw);
             StyleToggle(_btnDesktop, s.StandaloneDesktop, Color.FromArgb(95, 75, 195));
             StyleToggle(_btnGamepad, !s.StandaloneDesktop, Color.FromArgb(32, 130, 74));
 
@@ -5199,9 +5207,12 @@ namespace SCXInputBridge
             _lblConn.Text = connSb.ToString();
 
             _lblVigem.Text = s.DeckConnected
-                ? string.Format("ViGEm:   SC:{0} | Deck:{1}",
-                    s.VigemPlugged ? ("#" + s.VigemSerial) : "Off",
-                    s.DeckVigemSuppressed ? "UDP Only (Apollo/Sunshine)" : (s.DeckVigemPlugged ? ("#" + s.DeckVigemSerial) : "Off"))
+                ? (s.ConnectedDeviceCount == 1
+                    ? string.Format("ViGEm:   Deck: {0}",
+                        s.DeckVigemSuppressed ? "Streaming Aux (Apollo/Sunshine)" : (s.DeckVigemPlugged ? ("Steam Deck (Xinput) (#" + s.DeckVigemSerial + ")") : "Off"))
+                    : string.Format("ViGEm:   SC:{0} | Deck:{1}",
+                        s.VigemPlugged ? ("#" + s.VigemSerial) : "Off",
+                        s.DeckVigemSuppressed ? "Streaming Aux (Apollo/Sunshine)" : (s.DeckVigemPlugged ? ("#" + s.DeckVigemSerial) : "Off")))
                 : (s.VigemPlugged
                     ? string.Format("ViGEm:   Steam Controller (Xinput) (Slot #{0})  [Batt: {1}]", s.VigemSerial, batt)
                     : (s.SteamYielded ? "ViGEm:   Unplugged (Yielded to Steam)" : "ViGEm:   Unplugged (Controller Sleeping)"));
@@ -5390,7 +5401,7 @@ namespace SCXInputBridge
                 Text = "Steam Controller (Xinput)",
                 Visible = true
             };
-            _tray.DoubleClick += (s, e) => ShowConfig();
+            _tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) ShowConfig(); };
 
             _iconTimer = new System.Windows.Forms.Timer { Interval = 120 };
             _iconTimer.Tick += (s, e) =>
@@ -5594,7 +5605,7 @@ namespace SCXInputBridge
                     if (d.Kind == ControllerKind.SteamController) anySc = true;
                     if (d.Kind == ControllerKind.SteamDeck) anyDeck = true;
                     string battTxt = (d.BatteryPct >= 1 && d.BatteryPct <= 100) ? (d.BatteryPct + "%") : "";
-                    string modeTxt = !d.Connected ? "Sleeping" : (d.VigemSuppressedByExternal ? "UDP Only" : (d.DesktopActiveNow ? "Desktop" : "X360"));
+                    string modeTxt = !d.Connected ? "Sleeping" : (d.VigemSuppressedByExternal ? "Streaming Aux" : (d.DesktopActiveNow ? "Desktop" : "X360"));
                     string label = string.Format("{0}  [{1}{2} • {3}]",
                         d.DisplayName,
                         d.TransportLabel,
@@ -5744,8 +5755,8 @@ namespace SCXInputBridge
                 key = "green";
                 color = Color.FromArgb(56, 189, 248);
                 status = s.DeckVigemSuppressed
-                    ? string.Format("Deck • Augmented UDP • {0} Hz", s.DeckHz)
-                    : string.Format("Deck (Xinput) • {0} Hz", s.DeckHz);
+                    ? string.Format("Steam Deck (Aux) • Streaming • {0} Hz", s.DeckHz)
+                    : string.Format("Steam Deck (Xinput) • {0} Hz", s.DeckHz);
             }
             else if (s.SteamYielded)
             {
@@ -5779,7 +5790,8 @@ namespace SCXInputBridge
             }
 
             _miStatus.Text = status;
-            string tip = "SC Xinput: " + status;
+            string tipPrefix = (s.DeckConnected && s.ConnectedDeviceCount == 1) ? "Steam Deck: " : "SC Xinput: ";
+            string tip = tipPrefix + status;
             _tray.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
 
             if (key != _lastIconKey)

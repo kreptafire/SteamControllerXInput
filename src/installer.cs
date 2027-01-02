@@ -66,11 +66,16 @@ namespace SteamControllerXInputSetup
     {
         public const string AppTitle = "Steam Controller (Xinput)";
         public const string DeckTitle = "Steam Deck (Xinput)";
-        public const string AppVersion = "1.5.4";
+        public const string DefaultX360Title = "Controller (Xbox 360 For Windows)";
+        public const string AppVersion = "1.5.5";
         public const string Publisher = "kreptafire";
         public const string UninstallKeyName = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SteamControllerXInput";
-        public const string OemKeyPath = @"System\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM\VID_045E&PID_028E";
+        public const string OemKeyPath = @"System\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM\VID_045E&PID_02A2";
         public const string OemDeckKeyPath = @"System\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM\VID_045E&PID_02A1";
+        public const string DefaultX360OemKeyPath = @"System\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM\VID_045E&PID_028E";
+        public const string OemAuxDeckKeyPath = @"System\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM\VID_1209&PID_DF01";
+        public const string OemAuxScKeyPath = @"System\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM\VID_1209&PID_DF02";
+        public const string OemNativeDeckKeyPath = @"System\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM\VID_28DE&PID_1205";
         public const string ViGEmDownloadUrl = "https://github.com/nefarius/ViGEmBus/releases/download/v1.22.0/ViGEmBus_1.22.0_x64_x86_arm64.exe";
         public const string ViGEmExpectedSha256 = "89220A7865076B342892F98865F3499FB7C4CFD673159E89D352C360FD014C6A";
 
@@ -132,24 +137,35 @@ namespace SteamControllerXInputSetup
 
         public static void SetOemName(bool includeMachine)
         {
-            try
+            string[,] pairs = new string[,]
             {
-                using (RegistryKey k = Registry.CurrentUser.CreateSubKey(OemKeyPath))
-                    if (k != null) k.SetValue("OEMName", AppTitle, RegistryValueKind.String);
-                using (RegistryKey k = Registry.CurrentUser.CreateSubKey(OemDeckKeyPath))
-                    if (k != null) k.SetValue("OEMName", DeckTitle, RegistryValueKind.String);
-            }
-            catch { }
-            if (includeMachine)
+                { OemKeyPath, AppTitle },
+                { OemDeckKeyPath, DeckTitle },
+                { DefaultX360OemKeyPath, DefaultX360Title },
+                { OemAuxDeckKeyPath, "Steam Deck (Aux)" },
+                { OemAuxScKeyPath, "Steam Controller (Aux)" },
+                { OemNativeDeckKeyPath, "Steam Deck" }
+            };
+            for (int i = 0; i < pairs.GetLength(0); i++)
             {
                 try
                 {
-                    using (RegistryKey k = Registry.LocalMachine.CreateSubKey(OemKeyPath))
-                        if (k != null) k.SetValue("OEMName", AppTitle, RegistryValueKind.String);
-                    using (RegistryKey k = Registry.LocalMachine.CreateSubKey(OemDeckKeyPath))
-                        if (k != null) k.SetValue("OEMName", DeckTitle, RegistryValueKind.String);
+                    using (RegistryKey k = Registry.CurrentUser.CreateSubKey(pairs[i, 0]))
+                        if (k != null) k.SetValue("OEMName", pairs[i, 1], RegistryValueKind.String);
                 }
                 catch { }
+            }
+            if (includeMachine)
+            {
+                for (int i = 0; i < pairs.GetLength(0); i++)
+                {
+                    try
+                    {
+                        using (RegistryKey k = Registry.LocalMachine.CreateSubKey(pairs[i, 0]))
+                            if (k != null) k.SetValue("OEMName", pairs[i, 1], RegistryValueKind.String);
+                    }
+                    catch { }
+                }
             }
         }
 

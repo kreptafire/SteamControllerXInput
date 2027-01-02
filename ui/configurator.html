@@ -330,6 +330,67 @@ input[type=range]::-webkit-slider-thumb {
   box-shadow: var(--shadow); font-size: 12.5px; font-weight: 600; opacity: 0; pointer-events: none; transition: opacity 0.2s;
 }
 .ui-toast.show { opacity: 1; }
+
+/* Gamepad, Keyboard & Moonlight Touch Navigation */
+button, .btn, .pill, .tab, .nav-item, .os-cmd-pill, .os-row, .gp-btn, .kb-key, .seg-pill, .browse-item, .select-opt, .hotspot, select, input {
+  touch-action: manipulation;
+}
+.gp-focus {
+  outline: 2.5px solid #66c0f4 !important;
+  outline-offset: 2px;
+  box-shadow: 0 0 0 4px rgba(102, 192, 244, 0.28) !important;
+  scroll-margin: 56px;
+}
+.select-sheet {
+  width: min(460px, 92vw);
+  max-height: 78vh;
+  background: #1b2430;
+  border: 1px solid rgba(255,255,255,0.14);
+  border-radius: 8px;
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.select-sheet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(14,20,27,0.65);
+}
+.select-sheet-body {
+  padding: 10px 14px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.select-opt {
+  width: 100%;
+  text-align: left;
+  padding: 12px 14px;
+  min-height: 46px;
+  border-radius: 6px;
+  background: var(--row);
+  border: 1px solid rgba(255,255,255,0.08);
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.select-opt:hover { background: var(--row-hover); color: #fff; }
+.select-opt.active { background: var(--blue); color: #fff; border-color: #7bc7ff; font-weight: 600; }
+@media (max-width: 1320px) {
+  .btn, .pill, .tab, .nav-item, .os-cmd-pill { min-height: 36px; }
+  .pill { padding: 6px 13px; }
+  .os-row { padding: 10px 12px; gap: 10px; }
+  .browse-item { padding: 12px 14px; }
+  .picker { width: 95vw; max-height: 90vh; }
+  .drawer { width: min(500px, 92vw); }
+  .footer { font-size: 11px; gap: 10px; padding: 0 12px; }
+}
 </style>
 </head>
 <body>
@@ -447,8 +508,11 @@ input[type=range]::-webkit-slider-thumb {
 
   <!-- Bottom SteamOS Action Bar -->
   <div class="footer">
-    <span><span class="hint-key">ESC</span>Back</span>
-    <span><span class="hint-key">UDP</span>127.0.0.1:41955</span>
+    <span id="footHints" style="display:inline-flex;gap:12px;align-items:center">
+      <span><span class="hint-key">ARROWS</span>Navigate</span>
+      <span><span class="hint-key">ENTER</span>Select</span>
+      <span><span class="hint-key">ESC</span>Back</span>
+    </span>
     <span id="footProfile" style="color:#d0d8e0"></span>
     <div class="spacer"></div>
     <span id="footPerf"></span>
@@ -489,6 +553,17 @@ input[type=range]::-webkit-slider-thumb {
   </div>
 </div>
 
+<!-- ==================== CUSTOM TOUCH / CONTROLLER SELECT MODAL ==================== -->
+<div class="backdrop" id="selectModalBackdrop" style="z-index:85" onclick="if(event.target===this)closeSelectModal()">
+  <div class="select-sheet">
+    <div class="select-sheet-head">
+      <strong id="selectModalTitle" style="font-size:15px">Choose Option</strong>
+      <button class="btn btn-sm" onclick="closeSelectModal()">Cancel</button>
+    </div>
+    <div class="select-sheet-body" id="selectModalBody"></div>
+  </div>
+</div>
+
 <div class="ui-toast" id="uiToast"></div>
 
 <script>
@@ -510,7 +585,13 @@ var APP = {
   pickerCb: null,
   pickerTab: 'Gamepad',
   kbMods: { ctrl: false, shift: false, alt: false, win: false },
-  capturingKey: false
+  capturingKey: false,
+  userPickedTarget: false,
+  _lastDevStripHtml: '',
+  _focusStack: [],
+  _gpFocusEl: null,
+  _gpActive: false,
+  _activeSelectEl: null
 };
 
 function controllerSvgForType(t) {
@@ -568,10 +649,14 @@ function renderDeviceStrip() {
       '<span style="width:7px;height:7px;border-radius:50%;background:#64748b;display:inline-block"></span>' +
       '<span>Steam Deck</span><span style="color:var(--muted);font-size:10.5px">Offline • Profiles</span></button>';
   }
-  el.innerHTML = html;
+  if (html !== APP._lastDevStripHtml) {
+    APP._lastDevStripHtml = html;
+    el.innerHTML = html;
+  }
 }
 
-function selectControllerTarget(devId, cType) {
+function selectControllerTarget(devId, cType, isAuto) {
+  if (!isAuto) APP.userPickedTarget = true;
   APP.selectedDeviceId = devId || '';
   APP.selectedControllerType = cType === 'steam_deck' ? 'steam_deck' : 'steam_controller';
   var selId = activeProfileIdForSelection();
@@ -750,31 +835,36 @@ function markDirty() {
 // ==================== BOOT & POLL ====================
 async function boot() {
   var h = location.hash || '';
-  if (h.indexOf('#device=') === 0) APP.selectedDeviceId = decodeURIComponent(h.substring(8));
-  else if (h.indexOf('#type=') === 0) APP.selectedControllerType = decodeURIComponent(h.substring(6)) === 'steam_deck' ? 'steam_deck' : 'steam_controller';
+  if (h.indexOf('#device=') === 0) { APP.selectedDeviceId = decodeURIComponent(h.substring(8)); APP.userPickedTarget = true; }
+  else if (h.indexOf('#type=') === 0) { APP.selectedControllerType = decodeURIComponent(h.substring(6)) === 'steam_deck' ? 'steam_deck' : 'steam_controller'; APP.userPickedTarget = true; }
   await Promise.all([refreshState(), loadProfiles()]);
   if (APP.selectedDeviceId && APP.state && APP.state.devices) {
     var d = APP.state.devices.find(function(x) { return x.deviceId === APP.selectedDeviceId; });
-    if (d) selectControllerTarget(d.deviceId, d.kind);
+    if (d) selectControllerTarget(d.deviceId, d.kind, !APP.userPickedTarget);
   }
   if (h === '#browse') openBrowse('Steam Game Configs');
   setInterval(refreshState, 900);
   document.addEventListener('keydown', onGlobalKey);
+  document.addEventListener('pointerdown', onGlobalPointerDown, true);
+  requestAnimationFrame(pollGamepadNav);
 }
 
 async function refreshState() {
   try {
     APP.state = await api('/api/state');
     var s = APP.state;
-    if (s.pendingSelectDeviceId) {
-      var target = (s.devices || []).find(function(x) { return x.deviceId === s.pendingSelectDeviceId; });
-      if (target) selectControllerTarget(target.deviceId, target.kind);
-    } else if (s.pendingSelectType) {
-      selectControllerTarget('', s.pendingSelectType);
-    }
     var devs = s.devices || [];
-    if (APP.selectedDeviceId && !devs.some(function(x) { return x.deviceId === APP.selectedDeviceId; })) {
+    if (s.pendingSelectDeviceId) {
+      var target = devs.find(function(x) { return x.deviceId === s.pendingSelectDeviceId; });
+      if (target) selectControllerTarget(target.deviceId, target.kind, false);
+    } else if (s.pendingSelectType) {
+      selectControllerTarget('', s.pendingSelectType, false);
+    } else if (APP.selectedDeviceId && !devs.some(function(x) { return x.deviceId === APP.selectedDeviceId; })) {
       APP.selectedDeviceId = '';
+      APP.userPickedTarget = false;
+    } else if (!APP.userPickedTarget && !APP.selectedDeviceId) {
+      var autoDev = devs.find(function(d) { return d.connected; });
+      if (autoDev) selectControllerTarget(autoDev.deviceId, autoDev.kind, true);
     }
     renderDeviceStrip();
     var dot = document.getElementById('hwDot');
@@ -1174,12 +1264,17 @@ async function updateSetting(k, v) {
 
 // ==================== SETTINGS SLIDE-OVERS + LIVE SVG VISUALIZERS ====================
 function openDrawer(title, bodyHtml, footHtml) {
+  pushFocus();
   document.getElementById('drawerTitle').textContent = title;
   document.getElementById('drawerBody').innerHTML = bodyHtml;
   document.getElementById('drawerFoot').innerHTML = footHtml || '<button class="btn btn-primary" onclick="closeDrawer()">Close</button>';
   document.getElementById('drawerBackdrop').classList.add('open');
+  if (APP._gpActive) setTimeout(focusFirstInScope, 20);
 }
-function closeDrawer() { document.getElementById('drawerBackdrop').classList.remove('open'); }
+function closeDrawer() {
+  document.getElementById('drawerBackdrop').classList.remove('open');
+  popFocus();
+}
 
 function buildStickViz(sc) {
   var inR = Math.round(sc.innerDeadzone * 52);
@@ -1313,13 +1408,19 @@ function openActTargetPicker(path, idx, label) {
 
 // ==================== COMMAND PICKER MODAL ====================
 function openPicker(title, cb) {
+  pushFocus();
   APP.pickerCb = cb;
   APP.capturingKey = false;
   document.getElementById('pickerTitle').textContent = 'Bind Command — ' + title;
   document.getElementById('pickerBackdrop').classList.add('open');
   setPickerTab(APP.pickerTab || 'Gamepad');
+  if (APP._gpActive) setTimeout(focusFirstInScope, 20);
 }
-function closePicker() { APP.capturingKey = false; document.getElementById('pickerBackdrop').classList.remove('open'); }
+function closePicker() {
+  APP.capturingKey = false;
+  document.getElementById('pickerBackdrop').classList.remove('open');
+  popFocus();
+}
 function applyPickedTarget(partial) {
   var t = Object.assign({ kind:'None', gamepad:'None', keyVk:0, keyName:'None', keyCtrl:false, keyShift:false, keyAlt:false, keyWin:false, mouse:'None', actionSetName:'', actionSetHold:false }, partial);
   if (APP.pickerCb) APP.pickerCb(t);
@@ -1413,10 +1514,378 @@ function onGlobalKey(e) {
     applyPickedTarget({ kind:'Keyboard', keyVk:vk, keyName:e.key.toUpperCase(), keyCtrl:e.ctrlKey, keyShift:e.shiftKey, keyAlt:e.altKey, keyWin:false });
     return;
   }
+  var tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : '';
+  var inTextInput = (tag === 'textarea') || (tag === 'input' && (e.target.type === 'text' || e.target.type === 'search' || !e.target.type));
   if (e.key === 'Escape') {
-    if (document.getElementById('pickerBackdrop').classList.contains('open')) closePicker();
-    else if (document.getElementById('drawerBackdrop').classList.contains('open')) closeDrawer();
-    else if (APP.view !== 'summary') showView('summary');
+    e.preventDefault();
+    handleNavBack();
+    return;
+  }
+  if (inTextInput) return;
+  if (e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+    e.preventDefault();
+    var dir = e.key.replace('Arrow', '').toLowerCase();
+    if (!tryStepRange(dir)) moveFocusDir(dir);
+    return;
+  }
+  if (e.key === 'Enter' && APP._gpFocusEl && document.body.contains(APP._gpFocusEl)) {
+    if (tag !== 'button' && tag !== 'a') {
+      e.preventDefault();
+      activateFocused();
+    }
+  }
+}
+
+// ==================== GAMEPAD + ARROW + TOUCH NAVIGATION ====================
+function onGlobalPointerDown(e) {
+  if (e.target && e.target.closest && e.target.closest('#selectModalBackdrop')) return;
+  clearGpFocus();
+}
+
+function updateFooterHints(isGamepad) {
+  var el = document.getElementById('footHints');
+  if (!el) return;
+  if (isGamepad) {
+    el.innerHTML =
+      '<span><span class="hint-key">D-PAD/LS</span>Move</span>' +
+      '<span><span class="hint-key">A</span>Select</span>' +
+      '<span><span class="hint-key">B</span>Back</span>' +
+      '<span><span class="hint-key">LB/RB</span>Tab</span>' +
+      '<span><span class="hint-key">LT/RT</span>Set</span>' +
+      '<span><span class="hint-key">X</span>Actions</span>' +
+      '<span><span class="hint-key">Y</span>Save</span>';
+  } else {
+    el.innerHTML =
+      '<span><span class="hint-key">ARROWS</span>Navigate</span>' +
+      '<span><span class="hint-key">ENTER</span>Select</span>' +
+      '<span><span class="hint-key">ESC</span>Back</span>';
+  }
+}
+
+function pushFocus() {
+  if (APP._gpFocusEl && document.body.contains(APP._gpFocusEl)) {
+    APP._focusStack.push(APP._gpFocusEl);
+  } else {
+    APP._focusStack.push(document.activeElement || null);
+  }
+}
+
+function popFocus() {
+  var prev = APP._focusStack.pop();
+  if (APP._gpActive) {
+    setTimeout(function() {
+      if (prev && document.body.contains(prev) && isVisibleCandidate(prev)) setGpFocus(prev);
+      else focusFirstInScope();
+    }, 20);
+  }
+}
+
+function openSelectModal(selectEl) {
+  if (!selectEl || !selectEl.options) return;
+  pushFocus();
+  APP._activeSelectEl = selectEl;
+  var title = selectEl.getAttribute('aria-label') || selectEl.title || 'Choose Option';
+  var row = selectEl.closest ? selectEl.closest('.os-row') : null;
+  if (row) {
+    var lbl = row.querySelector('.os-row-label');
+    if (lbl && lbl.firstChild && lbl.firstChild.textContent) title = lbl.firstChild.textContent.trim();
+  }
+  document.getElementById('selectModalTitle').textContent = title;
+  var body = document.getElementById('selectModalBody');
+  body.innerHTML = '';
+  var activeBtn = null;
+  for (var i = 0; i < selectEl.options.length; i++) {
+    (function(opt) {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'select-opt' + (opt.value === selectEl.value ? ' active' : '');
+      btn.textContent = opt.textContent;
+      if (opt.disabled) btn.disabled = true;
+      btn.onclick = function() {
+        selectEl.value = opt.value;
+        closeSelectModal();
+        selectEl.dispatchEvent(new Event('change', { bubbles: true }));
+      };
+      body.appendChild(btn);
+      if (opt.value === selectEl.value) activeBtn = btn;
+    })(selectEl.options[i]);
+  }
+  document.getElementById('selectModalBackdrop').classList.add('open');
+  if (activeBtn) {
+    if (APP._gpActive) setGpFocus(activeBtn);
+    else activeBtn.scrollIntoView({ block: 'nearest' });
+  } else if (APP._gpActive) {
+    setTimeout(focusFirstInScope, 10);
+  }
+}
+
+function closeSelectModal() {
+  document.getElementById('selectModalBackdrop').classList.remove('open');
+  APP._activeSelectEl = null;
+  popFocus();
+}
+
+function getActiveBackdrop() {
+  var ids = ['selectModalBackdrop', 'pickerBackdrop', 'drawerBackdrop'];
+  for (var i = 0; i < ids.length; i++) {
+    var b = document.getElementById(ids[i]);
+    if (b && b.classList.contains('open')) return b;
+  }
+  return null;
+}
+
+function isVisibleCandidate(el) {
+  if (!el || el.disabled) return false;
+  if (el.closest) {
+    var closedBd = el.closest('.backdrop:not(.open)');
+    if (closedBd) return false;
+    var hiddenView = el.closest('.view:not(.active)');
+    if (hiddenView) return false;
+  }
+  var st = window.getComputedStyle(el);
+  if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') === 0) return false;
+  var r = el.getBoundingClientRect();
+  return r.width > 4 && r.height > 4;
+}
+
+function getNavCandidates() {
+  var scope = getActiveBackdrop() || document;
+  var sel = 'button, select, input[type="range"], input[type="checkbox"], input[type="text"], .pill, .tab, .nav-item, .os-cmd-pill, .os-row.clickable, .gp-btn, .kb-key, .seg-pill, .browse-item, .select-opt, .hotspot';
+  var nodes = scope.querySelectorAll(sel);
+  var out = [];
+  for (var i = 0; i < nodes.length; i++) {
+    if (isVisibleCandidate(nodes[i])) out.push(nodes[i]);
+  }
+  return out;
+}
+
+function clearGpFocus() {
+  if (APP._gpFocusEl) {
+    APP._gpFocusEl.classList.remove('gp-focus');
+    APP._gpFocusEl = null;
+  }
+}
+
+function setGpFocus(el) {
+  clearGpFocus();
+  if (!el) return;
+  APP._gpFocusEl = el;
+  el.classList.add('gp-focus');
+  try { el.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch (e) {}
+}
+
+function focusFirstInScope() {
+  var cands = getNavCandidates();
+  if (!cands.length) return;
+  var prefer = cands.find(function(x) { return x.classList.contains('active') && x.classList.contains('select-opt'); }) ||
+               cands.find(function(x) { return x.classList.contains('active'); }) ||
+               cands[0];
+  setGpFocus(prefer);
+}
+
+function moveFocusDir(dir) {
+  var cands = getNavCandidates();
+  if (!cands.length) return;
+  var cur = APP._gpFocusEl;
+  if (!cur || cands.indexOf(cur) < 0) {
+    focusFirstInScope();
+    return;
+  }
+  var cr = cur.getBoundingClientRect();
+  var cx = cr.left + cr.width / 2;
+  var cy = cr.top + cr.height / 2;
+  var best = null;
+  var bestScore = 1e12;
+  for (var i = 0; i < cands.length; i++) {
+    var el = cands[i];
+    if (el === cur) continue;
+    var r = el.getBoundingClientRect();
+    var ex = r.left + r.width / 2;
+    var ey = r.top + r.height / 2;
+    var dx = ex - cx;
+    var dy = ey - cy;
+    var primary = 0, cross = 0;
+    if (dir === 'left') { if (dx >= -4) continue; primary = -dx; cross = Math.abs(dy); }
+    else if (dir === 'right') { if (dx <= 4) continue; primary = dx; cross = Math.abs(dy); }
+    else if (dir === 'up') { if (dy >= -4) continue; primary = -dy; cross = Math.abs(dx); }
+    else if (dir === 'down') { if (dy <= 4) continue; primary = dy; cross = Math.abs(dx); }
+    var score = primary + cross * 2.4;
+    if (score < bestScore) {
+      bestScore = score;
+      best = el;
+    }
+  }
+  if (best) setGpFocus(best);
+}
+
+function tryStepRange(dir) {
+  var el = APP._gpFocusEl;
+  if (!el || el.tagName.toLowerCase() !== 'input' || el.type !== 'range') return false;
+  if (dir !== 'left' && dir !== 'right') return false;
+  var min = parseFloat(el.min || '0');
+  var max = parseFloat(el.max || '100');
+  var step = parseFloat(el.step || ((max - min) / 20));
+  if (!isFinite(step) || step <= 0) step = 1;
+  var val = parseFloat(el.value || '0') + (dir === 'right' ? step : -step);
+  if (val < min) val = min;
+  if (val > max) val = max;
+  el.value = String(val);
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+  return true;
+}
+
+function activateFocused() {
+  var el = APP._gpFocusEl;
+  if (!el || !document.body.contains(el)) { focusFirstInScope(); return; }
+  var tag = el.tagName.toLowerCase();
+  if (tag === 'select') { openSelectModal(el); return; }
+  if (tag === 'input' && el.type === 'checkbox') {
+    el.checked = !el.checked;
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    return;
+  }
+  if (tag === 'input' && el.type === 'text') { el.focus(); return; }
+  el.click();
+}
+
+function handleNavBack() {
+  if (document.getElementById('selectModalBackdrop').classList.contains('open')) closeSelectModal();
+  else if (document.getElementById('pickerBackdrop').classList.contains('open')) closePicker();
+  else if (document.getElementById('drawerBackdrop').classList.contains('open')) closeDrawer();
+  else if (APP.view !== 'summary') showView('summary');
+}
+
+function cycleTabs(delta) {
+  var bd = getActiveBackdrop();
+  if (bd && bd.id === 'pickerBackdrop') {
+    var tabs = ['Gamepad', 'Keyboard', 'Mouse', 'ActionSet', 'UdpPlugin'];
+    var idx = tabs.indexOf(APP.pickerTab || 'Gamepad');
+    var next = tabs[(idx + delta + tabs.length) % tabs.length];
+    setPickerTab(next);
+    setTimeout(focusFirstInScope, 10);
+    return;
+  }
+  if (bd) return;
+  if (APP.view === 'edit' && typeof NAV_CATS !== 'undefined' && NAV_CATS.length) {
+    var cIdx = NAV_CATS.findIndex(function(c) { return c.id === APP.editCat; });
+    if (cIdx < 0) cIdx = 0;
+    APP.editCat = NAV_CATS[(cIdx + delta + NAV_CATS.length) % NAV_CATS.length].id;
+    renderEdit();
+    setTimeout(focusFirstInScope, 10);
+    return;
+  }
+  var views = ['summary', 'edit', 'layout', 'browse'];
+  var vIdx = views.indexOf(APP.view);
+  var nextV = views[(vIdx + delta + views.length) % views.length];
+  if (nextV === 'browse') openBrowse('Steam Game Configs');
+  else showView(nextV);
+  setTimeout(focusFirstInScope, 10);
+}
+
+function cycleActionSets(delta) {
+  if (getActiveBackdrop()) return;
+  var p = APP.activeProfile;
+  if (!p || !p.actionSets || p.actionSets.length < 2) return;
+  var next = (APP.setIdx + delta + p.actionSets.length) % p.actionSets.length;
+  selectActionSet(next);
+}
+
+function getActiveScrollEl() {
+  var bd = getActiveBackdrop();
+  if (bd) {
+    if (bd.id === 'selectModalBackdrop') return document.getElementById('selectModalBody');
+    if (bd.id === 'pickerBackdrop') return document.getElementById('pickerBody');
+    if (bd.id === 'drawerBackdrop') return document.getElementById('drawerBody');
+  }
+  if (APP.view === 'edit') return document.getElementById('editDetail');
+  if (APP.view === 'browse') return document.getElementById('browseList');
+  return null;
+}
+
+var _gpPrevBtns = {};
+var _gpDirHeld = '';
+var _gpDirNextMs = 0;
+var _gpLastFrameMs = 0;
+
+function pollGamepadNav(nowMs) {
+  requestAnimationFrame(pollGamepadNav);
+  var dt = _gpLastFrameMs ? Math.min(50, nowMs - _gpLastFrameMs) : 16;
+  _gpLastFrameMs = nowMs;
+  if (!document.hasFocus() || APP.capturingKey) return;
+  if (!navigator.getGamepads) return;
+  var pads = navigator.getGamepads();
+  if (!pads) return;
+  var pad = null;
+  for (var i = 0; i < pads.length; i++) {
+    if (pads[i] && pads[i].connected) { pad = pads[i]; break; }
+  }
+  if (!pad) return;
+
+  function pressed(idx) {
+    var b = pad.buttons[idx];
+    return !!(b && (b.pressed || b.value > 0.55));
+  }
+  function edge(idx) {
+    var cur = pressed(idx);
+    var prev = !!_gpPrevBtns[idx];
+    _gpPrevBtns[idx] = cur;
+    return cur && !prev;
+  }
+
+  var anyInput = false;
+  var up = pressed(12) || (pad.axes[1] || 0) < -0.55;
+  var dn = pressed(13) || (pad.axes[1] || 0) > 0.55;
+  var lf = pressed(14) || (pad.axes[0] || 0) < -0.55;
+  var rt = pressed(15) || (pad.axes[0] || 0) > 0.55;
+  var dir = up ? 'up' : (dn ? 'down' : (lf ? 'left' : (rt ? 'right' : '')));
+
+  if (dir) {
+    anyInput = true;
+    if (dir !== _gpDirHeld) {
+      _gpDirHeld = dir;
+      _gpDirNextMs = nowMs + 340;
+      if (!tryStepRange(dir)) moveFocusDir(dir);
+    } else if (nowMs >= _gpDirNextMs) {
+      _gpDirNextMs = nowMs + 115;
+      if (!tryStepRange(dir)) moveFocusDir(dir);
+    }
+  } else {
+    _gpDirHeld = '';
+  }
+
+  var ry = pad.axes[3] || 0;
+  if (Math.abs(ry) > 0.25) {
+    anyInput = true;
+    var sc = getActiveScrollEl();
+    var px = ry * 0.72 * dt;
+    if (sc) sc.scrollTop += px;
+    else window.scrollBy(0, px);
+  }
+
+  if (edge(0)) { anyInput = true; activateFocused(); }
+  if (edge(1)) { anyInput = true; handleNavBack(); }
+  if (edge(4)) { anyInput = true; cycleTabs(-1); }
+  if (edge(5)) { anyInput = true; cycleTabs(1); }
+  if (edge(6)) { anyInput = true; cycleActionSets(-1); }
+  if (edge(7)) { anyInput = true; cycleActionSets(1); }
+  if (edge(2)) {
+    anyInput = true;
+    if (document.getElementById('pickerBackdrop').classList.contains('open')) applyPickedTarget({ kind: 'None' });
+    else if (!getActiveBackdrop()) openLayoutActions();
+  }
+  if (edge(3)) {
+    anyInput = true;
+    if (!getActiveBackdrop()) {
+      if (APP.dirty) saveActiveProfile(false);
+      else openBrowse('Steam Game Configs');
+    }
+  }
+
+  if (anyInput && !APP._gpActive) {
+    APP._gpActive = true;
+    updateFooterHints(true);
+    if (!APP._gpFocusEl) focusFirstInScope();
   }
 }
 

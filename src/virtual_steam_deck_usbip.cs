@@ -965,7 +965,7 @@ namespace SCXInputBridge
             if (idx == 0) return new byte[] { 0x04, 0x03, 0x09, 0x04 };
             string s = null;
             if (idx == 1) s = "Valve Software";
-            else if (idx == 2 || idx == 4) s = "Steam Controller";
+            else if (idx == 2 || idx == 4) s = "Steam Deck";
             else if (idx == 3) s = _serialAscii;
             if (s == null) return null;
             byte[] utf16 = Encoding.Unicode.GetBytes(s);
