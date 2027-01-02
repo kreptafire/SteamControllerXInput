@@ -5706,13 +5706,102 @@ namespace SCXInputBridge
         }
     }
 
+    internal static class StartupManager
+    {
+        private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        private const string RunValueName = "SteamControllerXInput";
+        private static readonly string[] LegacyShortcutNames = new[] { "SC XInput Bridge.lnk", "Steam Controller XInput.lnk" };
+
+        private static bool HasAnyShortcut()
+        {
+            Environment.SpecialFolder[] folders = new[]
+            {
+                Environment.SpecialFolder.Startup,
+                Environment.SpecialFolder.CommonStartup
+            };
+            for (int f = 0; f < folders.Length; f++)
+            {
+                string dir;
+                try { dir = Environment.GetFolderPath(folders[f]); }
+                catch { continue; }
+                if (string.IsNullOrEmpty(dir)) continue;
+                for (int n = 0; n < LegacyShortcutNames.Length; n++)
+                {
+                    if (File.Exists(Path.Combine(dir, LegacyShortcutNames[n])))
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        private static void DeleteShortcuts(Environment.SpecialFolder folder)
+        {
+            string dir;
+            try { dir = Environment.GetFolderPath(folder); }
+            catch { return; }
+            if (string.IsNullOrEmpty(dir)) return;
+            for (int n = 0; n < LegacyShortcutNames.Length; n++)
+            {
+                string p = Path.Combine(dir, LegacyShortcutNames[n]);
+                if (File.Exists(p))
+                {
+                    try { File.Delete(p); } catch { }
+                }
+            }
+        }
+
+        public static bool IsEnabled()
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKeyPath, false))
+                {
+                    if (k != null)
+                    {
+                        string v = k.GetValue(RunValueName) as string;
+                        if (!string.IsNullOrEmpty(v)) return true;
+                    }
+                }
+            }
+            catch { }
+            return HasAnyShortcut();
+        }
+
+        public static bool SetEnabled(bool enable)
+        {
+            try
+            {
+                if (enable)
+                {
+                    using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RunKeyPath))
+                    {
+                        if (k != null)
+                            k.SetValue(RunValueName, "\"" + Application.ExecutablePath + "\"", RegistryValueKind.String);
+                    }
+                }
+                else
+                {
+                    using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKeyPath, true))
+                    {
+                        if (k != null)
+                            k.DeleteValue(RunValueName, false);
+                    }
+                    DeleteShortcuts(Environment.SpecialFolder.Startup);
+                    DeleteShortcuts(Environment.SpecialFolder.CommonStartup);
+                }
+            }
+            catch { }
+            return IsEnabled() == enable;
+        }
+    }
+
     internal sealed class TrayAppContext : ApplicationContext
     {
         private readonly DriverEngine _engine;
         private readonly NotifyIcon _tray;
         private readonly ToolStripMenuItem _miStatus;
         private readonly ToolStripMenuItem _miDesktop, _miGamepad;
-        private readonly ToolStripMenuItem _miTrackball, _miHaptics, _miSteam, _miToasts, _miDsuServer, _miLegacyUdp;
+        private readonly ToolStripMenuItem _miTrackball, _miHaptics, _miSteam, _miToasts, _miStartup, _miDsuServer, _miLegacyUdp;
         private readonly ToolStripMenuItem _miFricLow, _miFricMed, _miFricHigh;
         private readonly ToolStripMenuItem _miSensLow, _miSensMed, _miSensHigh;
         private readonly ToolStripMenuItem _miScrCirc, _miScrVert;
@@ -5766,6 +5855,14 @@ namespace SCXInputBridge
 
             _miToasts = new ToolStripMenuItem("Show Mode Toasts");
             _miToasts.Click += (s, e) => { _engine.Settings.SetShowModeToasts(!_engine.Settings.ShowModeToasts); UpdateTray(); };
+
+            _miStartup = new ToolStripMenuItem("Run on Startup");
+            _miStartup.Click += (s, e) =>
+            {
+                bool want = !StartupManager.IsEnabled();
+                StartupManager.SetEnabled(want);
+                UpdateTray();
+            };
 
             ToolStripMenuItem subTrackpad = new ToolStripMenuItem("Trackpad Options");
             _miTrackball = new ToolStripMenuItem("Trackball Inertia");
@@ -5841,6 +5938,7 @@ namespace SCXInputBridge
                 _miGamepad,
                 subSwitch,
                 _miToasts,
+                _miStartup,
                 subTrackpad,
                 new ToolStripSeparator(),
                 _miSteam,
@@ -6167,6 +6265,7 @@ namespace SCXInputBridge
             _miDesktop.Checked = s.StandaloneDesktop;
             _miGamepad.Checked = !s.StandaloneDesktop;
             _miToasts.Checked = _engine.Settings.ShowModeToasts;
+            _miStartup.Checked = StartupManager.IsEnabled();
             DesktopSwitchBinding curSw = _engine.Settings.DesktopSwitch;
             for (int i = 0; i < SwitchMeta.All.Length; i++)
                 _miSwitches[i].Checked = SwitchMeta.All[i] == curSw;

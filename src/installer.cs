@@ -106,7 +106,7 @@ namespace SteamControllerXInputSetup
         public const string AppTitle = "Steam Controller (Xinput)";
         public const string DeckTitle = "Steam Deck (Xinput)";
         public const string DefaultX360Title = "Controller (Xbox 360 For Windows)";
-        public const string AppVersion = "1.5.13";
+        public const string AppVersion = "1.5.14";
         public const string Publisher = "kreptafire";
         public const string UninstallKeyName = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SteamControllerXInput";
         public const string OemKeyPath = @"System\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM\VID_045E&PID_02A2";
@@ -301,27 +301,36 @@ namespace SteamControllerXInputSetup
             string progRoot = machineInstall
                 ? Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms)
                 : Environment.GetFolderPath(Environment.SpecialFolder.Programs);
-            string startupDir = machineInstall
-                ? Environment.GetFolderPath(Environment.SpecialFolder.CommonStartup)
-                : Environment.GetFolderPath(Environment.SpecialFolder.Startup);
 
             string menuFolder = Path.Combine(progRoot, "Steam Controller XInput");
             Directory.CreateDirectory(menuFolder);
             CreateShortcut(Path.Combine(menuFolder, AppTitle + ".lnk"), exePath, dir, "", "Steam Controller (Xinput) Driver Emulator");
             CreateShortcut(Path.Combine(menuFolder, "Uninstall.lnk"), uninstPath, dir, "/uninstall", "Uninstall Steam Controller (Xinput)");
 
-            // Clean legacy per-user startup links to avoid double-launch
-            string userStartup = Environment.GetFolderPath(Environment.SpecialFolder.Startup);
-            foreach (string oldName in new[] { "SC XInput Bridge.lnk", "Steam Controller XInput.lnk" })
+            // Migrate autostart from legacy Startup/CommonStartup shortcuts to per-user HKCU\Run
+            // so normal-integrity tray toggles work instantaneously without UAC.
+            foreach (Environment.SpecialFolder sf in new[] { Environment.SpecialFolder.Startup, Environment.SpecialFolder.CommonStartup })
             {
-                string oldLnk = Path.Combine(userStartup, oldName);
-                if (File.Exists(oldLnk)) { try { File.Delete(oldLnk); } catch { } }
+                string sd;
+                try { sd = Environment.GetFolderPath(sf); } catch { continue; }
+                if (string.IsNullOrEmpty(sd)) continue;
+                foreach (string oldName in new[] { "SC XInput Bridge.lnk", "Steam Controller XInput.lnk" })
+                {
+                    string oldLnk = Path.Combine(sd, oldName);
+                    if (File.Exists(oldLnk)) { try { File.Delete(oldLnk); } catch { } }
+                }
             }
-            string startupLnk = Path.Combine(startupDir, "Steam Controller XInput.lnk");
-            if (autostart)
-                CreateShortcut(startupLnk, exePath, dir, "", "Start Steam Controller (Xinput) at login");
-            else if (File.Exists(startupLnk))
-                try { File.Delete(startupLnk); } catch { }
+            try
+            {
+                using (RegistryKey rk = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
+                {
+                    if (autostart)
+                        rk.SetValue("SteamControllerXInput", "\"" + exePath + "\"", RegistryValueKind.String);
+                    else
+                        rk.DeleteValue("SteamControllerXInput", false);
+                }
+            }
+            catch { }
 
             RegistryKey root = machineInstall ? Registry.LocalMachine : Registry.CurrentUser;
             using (RegistryKey u = root.CreateSubKey(UninstallKeyName))
@@ -363,14 +372,28 @@ namespace SteamControllerXInputSetup
             string progRoot = machine
                 ? Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms)
                 : Environment.GetFolderPath(Environment.SpecialFolder.Programs);
-            string startupDir = machine
-                ? Environment.GetFolderPath(Environment.SpecialFolder.CommonStartup)
-                : Environment.GetFolderPath(Environment.SpecialFolder.Startup);
 
             string menuFolder = Path.Combine(progRoot, "Steam Controller XInput");
             if (Directory.Exists(menuFolder)) { try { Directory.Delete(menuFolder, true); } catch { } }
-            string startupLnk = Path.Combine(startupDir, "Steam Controller XInput.lnk");
-            if (File.Exists(startupLnk)) { try { File.Delete(startupLnk); } catch { } }
+            try
+            {
+                using (RegistryKey rk = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true))
+                {
+                    if (rk != null) rk.DeleteValue("SteamControllerXInput", false);
+                }
+            }
+            catch { }
+            foreach (Environment.SpecialFolder sf in new[] { Environment.SpecialFolder.Startup, Environment.SpecialFolder.CommonStartup })
+            {
+                string sd;
+                try { sd = Environment.GetFolderPath(sf); } catch { continue; }
+                if (string.IsNullOrEmpty(sd)) continue;
+                foreach (string oldName in new[] { "SC XInput Bridge.lnk", "Steam Controller XInput.lnk" })
+                {
+                    string oldLnk = Path.Combine(sd, oldName);
+                    if (File.Exists(oldLnk)) { try { File.Delete(oldLnk); } catch { } }
+                }
+            }
 
             try
             {
