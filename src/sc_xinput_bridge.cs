@@ -2272,6 +2272,58 @@ namespace SCXInputBridge
         public RemoteTouchInjector RemoteTouch { get { return _remoteTouch; } }
         private readonly SteamActiveProfileMonitor _steamProfileMonitor = new SteamActiveProfileMonitor();
         private readonly CemuhookDsuServer _dsuServer = new CemuhookDsuServer();
+        private readonly object _extSetLock = new object();
+        private string _extSetProfileId = null;
+        private int _extSetIndex = -1;
+        private long _extSetUntilMs = 0;
+
+        public void SetExternalActionSet(string profileId, int setIndex, bool focused)
+        {
+            lock (_extSetLock)
+            {
+                if (!focused || string.IsNullOrEmpty(profileId) || setIndex < 0)
+                {
+                    _extSetProfileId = null;
+                    _extSetIndex = -1;
+                    _extSetUntilMs = 0;
+                }
+                else
+                {
+                    _extSetProfileId = profileId;
+                    _extSetIndex = setIndex;
+                    _extSetUntilMs = _sw.ElapsedMilliseconds + 60000L;
+                }
+            }
+        }
+
+        private int GetExternalActionSetForProfile(ControllerProfile prof, long nowMs)
+        {
+            lock (_extSetLock)
+            {
+                if (prof == null || _extSetIndex < 0 || string.IsNullOrEmpty(_extSetProfileId) || nowMs > _extSetUntilMs)
+                    return -1;
+                if (string.Equals(prof.Id, _extSetProfileId, StringComparison.OrdinalIgnoreCase))
+                    return _extSetIndex;
+                return -1;
+            }
+        }
+
+        public void GetExternalActionSetDebug(out string profileId, out int setIndex)
+        {
+            lock (_extSetLock)
+            {
+                if (_extSetIndex < 0 || string.IsNullOrEmpty(_extSetProfileId) || _sw.ElapsedMilliseconds > _extSetUntilMs)
+                {
+                    profileId = "";
+                    setIndex = -1;
+                }
+                else
+                {
+                    profileId = _extSetProfileId;
+                    setIndex = _extSetIndex;
+                }
+            }
+        }
 
         // Streaming Steam Big Picture Mode system button forwarding (Ctrl+1 / Ctrl+2 / Shift+Tab)
         private long _bpmLastCheckMs = -1000;
@@ -3702,7 +3754,10 @@ namespace SCXInputBridge
                         sess.Runtime.SelectActionSetByName(effProf, "Gamepad");
                 }
 
-                if (clientConnected && appFocused && effProf != null && effProf.ActionSets.Count > 1 && gMode < effProf.ActionSets.Count)
+                int extSetIdx = GetExternalActionSetForProfile(effProf, nowMs);
+                if (extSetIdx >= 0 && effProf != null && effProf.ActionSets.Count > 1 && extSetIdx < effProf.ActionSets.Count)
+                    sess.Runtime.SelectActionSetByIndex(effProf, extSetIdx);
+                else if (clientConnected && appFocused && effProf != null && effProf.ActionSets.Count > 1 && gMode < effProf.ActionSets.Count)
                     sess.Runtime.SelectActionSetByIndex(effProf, gMode);
 
                 TritonState stForProfile = st;

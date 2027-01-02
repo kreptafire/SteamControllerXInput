@@ -946,9 +946,21 @@ namespace SCXInputBridge
                     {
                         Dictionary<string, object> d = MiniJson.Parse(body) as Dictionary<string, object>;
                         byte side = (byte)Math.Max(0, Math.Min(2, MiniJson.Int(d, "side", 2)));
+                        byte cmd = (byte)Math.Max(1, Math.Min(2, MiniJson.Int(d, "cmd", Protocol.HapticCmdClick)));
+                        int gainDb = Math.Max(-24, Math.Min(0, MiniJson.Int(d, "gainDb", -3)));
                         string devId = MiniJson.Str(d, "deviceId", "");
-                        _engine.TriggerTestHaptic(side, Protocol.HapticCmdClick, -3, string.IsNullOrEmpty(devId) ? null : devId);
+                        _engine.TriggerTestHaptic(side, cmd, (sbyte)gainDb, string.IsNullOrEmpty(devId) ? null : devId);
                         WriteJson(ns, "{\"ok\":true}");
+                        return;
+                    }
+                    if (path == "/api/action-set" && method == "POST")
+                    {
+                        Dictionary<string, object> d = MiniJson.Parse(body) as Dictionary<string, object>;
+                        string profileId = MiniJson.Str(d, "profileId", "");
+                        int setIndex = MiniJson.Int(d, "setIndex", -1);
+                        bool focused = MiniJson.Bool(d, "focused", true);
+                        _engine.SetExternalActionSet(profileId, setIndex, focused);
+                        WriteJson(ns, "{\"ok\":true,\"profileId\":" + MiniJson.Esc(focused ? profileId : "") + ",\"setIndex\":" + (focused ? setIndex : -1).ToString(CultureInfo.InvariantCulture) + "}");
                         return;
                     }
 
@@ -1082,6 +1094,11 @@ namespace SCXInputBridge
             sb.Append(",\"activeProfileName\":").Append(MiniJson.Esc(s.ActiveProfileName ?? ""));
             sb.Append(",\"activeActionSetName\":").Append(MiniJson.Esc(s.ActiveActionSetName ?? ""));
             sb.Append(",\"activeActionSetIndex\":").Append(_engine.ActiveActionSetIndex);
+            string extProfId;
+            int extSetIdx;
+            _engine.GetExternalActionSetDebug(out extProfId, out extSetIdx);
+            sb.Append(",\"extActionSetProfileId\":").Append(MiniJson.Esc(extProfId ?? ""));
+            sb.Append(",\"extActionSetIndex\":").Append(extSetIdx);
             sb.Append(",\"hidHz\":").Append(s.HidHz);
             sb.Append(",\"udpPps\":").Append(s.UdpPps);
             sb.Append(",\"latAvgUs\":").Append(s.LatAvgUs.ToString("0.0", CultureInfo.InvariantCulture));
