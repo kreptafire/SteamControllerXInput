@@ -1410,8 +1410,8 @@ namespace SCXInputBridge
             try { Directory.CreateDirectory(appData); } catch { }
             _path = Path.Combine(appData, "settings.ini");
             YieldToSteam = true;
-            // Always start in Controller Mode (never persist Desktop mode across restarts/sleep)
-            StandaloneDesktop = false;
+            // Default to Desktop Mode on startup/wake (matching Steam Desktop Layout default)
+            StandaloneDesktop = true;
             TrackballEnabled = true;
             TrackballFriction = FrictionPreset.Medium;
             TrackpadHaptics = true;
@@ -2502,6 +2502,28 @@ namespace SCXInputBridge
             return "Steam Controller #" + idx;
         }
 
+        private static bool ProfileHasDesktopSet(ControllerProfile p)
+        {
+            if (p == null || p.ActionSets == null) return false;
+            for (int i = 0; i < p.ActionSets.Count; i++)
+            {
+                if (string.Equals(p.ActionSets[i].Name, "Desktop", StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool ProfileHasDesktopAndGamepadSets(ControllerProfile p)
+        {
+            if (!ProfileHasDesktopSet(p)) return false;
+            for (int i = 0; i < p.ActionSets.Count; i++)
+            {
+                if (string.Equals(p.ActionSets[i].Name, "Gamepad", StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+
         private void SyncSessionDesktopActionSet(ControllerSession sess, bool desktop)
         {
             string effId = sess.AutoMatchedProfileId ?? Settings.GetProfileForDevice(sess.DeviceId, sess.ControllerType);
@@ -2531,7 +2553,7 @@ namespace SCXInputBridge
             if (desktop)
                 EnqueueToast(prefix + "Desktop Mode", "Trackpad mouse & shortcuts active", Color.FromArgb(56, 189, 248));
             else
-                EnqueueToast(prefix + "Controller Mode", sess.VigemSuppressedByExternal ? "Augmented UDP active (Apollo/Sunshine 360)" : (sess.Pad.FriendlyName + " active"), Color.FromArgb(52, 211, 153));
+                EnqueueToast(prefix + "Gamepad Mode", sess.VigemSuppressedByExternal ? "Augmented UDP active (Apollo/Sunshine 360)" : (sess.Pad.FriendlyName + " active"), Color.FromArgb(52, 211, 153));
         }
 
         private void FlipSessionStandaloneMode(ControllerSession sess, long nowMs)
@@ -2552,7 +2574,7 @@ namespace SCXInputBridge
             if (primary != null)
                 SetDeviceStandaloneMode(primary.DeviceId, desktop, showToast);
             else if (showToast)
-                EnqueueToast(desktop ? "Desktop Mode" : "Controller Mode", "Applied as default", desktop ? Color.FromArgb(56, 189, 248) : Color.FromArgb(52, 211, 153));
+                EnqueueToast(desktop ? "Desktop Mode" : "Gamepad Mode", "Applied as default", desktop ? Color.FromArgb(56, 189, 248) : Color.FromArgb(52, 211, 153));
         }
 
         public void SetDeviceStandaloneMode(string deviceId, bool desktop, bool showToast)
@@ -2566,18 +2588,21 @@ namespace SCXInputBridge
             bool changed;
             lock (sess.StateLock)
             {
+                bool hasAuto = !string.IsNullOrEmpty(sess.AutoMatchedProfileId);
                 changed = (sess.StandaloneDesktop != desktop);
                 sess.StandaloneDesktop = desktop;
+                sess.DesktopActiveNow = desktop && !hasAuto;
             }
             if (sess == GetPrimarySession(true))
                 Settings.SetStandaloneDesktop(desktop);
-            SyncSessionDesktopActionSet(sess, desktop);
             if (changed)
             {
+                sess.Runtime.ReleaseAll();
+                sess.Desktop.ReleaseAll();
                 if (desktop) sess.ZeroPad(false);
-                else sess.Desktop.ReleaseAll();
-                if (showToast) ShowModeToastForSession(sess, desktop);
             }
+            SyncSessionDesktopActionSet(sess, desktop);
+            if (changed && showToast) ShowModeToastForSession(sess, desktop);
         }
 
         public void SelectActionSet(ControllerProfile profile, int idx)
@@ -2588,7 +2613,31 @@ namespace SCXInputBridge
         public void SelectDeviceActionSet(string deviceId, ControllerProfile profile, int idx)
         {
             ControllerSession sess = GetSessionById(deviceId) ?? GetPrimarySession(true);
-            if (sess != null) sess.Runtime.SelectActionSetByIndex(profile, idx);
+            if (sess == null) return;
+            sess.Runtime.SelectActionSetByIndex(profile, idx);
+            if (profile != null && idx >= 0 && idx < profile.ActionSets.Count && ProfileHasDesktopAndGamepadSets(profile))
+            {
+                string sName = profile.ActionSets[idx].Name;
+                if (string.Equals(sName, "Desktop", StringComparison.OrdinalIgnoreCase))
+                {
+                    lock (sess.StateLock)
+                    {
+                        sess.StandaloneDesktop = true;
+                        sess.DesktopActiveNow = string.IsNullOrEmpty(sess.AutoMatchedProfileId);
+                    }
+                    if (sess == GetPrimarySession(true)) Settings.SetStandaloneDesktop(true);
+                    sess.ZeroPad(false);
+                }
+                else if (string.Equals(sName, "Gamepad", StringComparison.OrdinalIgnoreCase))
+                {
+                    lock (sess.StateLock)
+                    {
+                        sess.StandaloneDesktop = false;
+                        sess.DesktopActiveNow = false;
+                    }
+                    if (sess == GetPrimarySession(true)) Settings.SetStandaloneDesktop(false);
+                }
+            }
         }
 
         public void ClearAutoProfileOverride()
@@ -2622,7 +2671,7 @@ namespace SCXInputBridge
             {
                 lock (sess.StateLock) sess.AutoMatchedProfileId = null;
                 ControllerProfile p = Profiles.GetById(profileId);
-                sess.Runtime.SelectActionSetByIndex(p, 0);
+                SyncSessionDesktopActionSet(sess, sess.StandaloneDesktop);
                 EnqueueToast(sess.DisplayName + ": " + p.Name, "Switched active profile", Color.FromArgb(56, 189, 248));
             }
             else
@@ -2635,7 +2684,7 @@ namespace SCXInputBridge
                         if (kv.Value.ControllerType == normType)
                         {
                             lock (kv.Value.StateLock) kv.Value.AutoMatchedProfileId = null;
-                            kv.Value.Runtime.SelectActionSetByIndex(p, 0);
+                            SyncSessionDesktopActionSet(kv.Value, kv.Value.StandaloneDesktop);
                         }
                     }
                 }
@@ -3012,7 +3061,6 @@ namespace SCXInputBridge
             }
 
             bool wasConnected;
-            bool standaloneDesktopNow;
             lock (sess.StateLock)
             {
                 wasConnected = sess.Connected;
@@ -3022,10 +3070,20 @@ namespace SCXInputBridge
                 sess.LastRawState = st;
                 sess.PacketCountWindow++;
                 sess.VigemSuppressedByExternal = suppressed;
-                standaloneDesktopNow = sess.StandaloneDesktop;
             }
 
-            bool wantRemoteNativeSteam = isRemoteDeck && !suppressed && _steamYielded && !_testIsolate && !standaloneDesktopNow && VirtualSteamDeckUsbipDevice.IsUsbipAvailable;
+            if (!wasConnected)
+            {
+                bool wakeDesk = Settings.StandaloneDesktop;
+                lock (sess.StateLock)
+                {
+                    sess.StandaloneDesktop = wakeDesk;
+                    sess.DesktopActiveNow = string.IsNullOrEmpty(sess.AutoMatchedProfileId) && wakeDesk;
+                }
+                SyncSessionDesktopActionSet(sess, wakeDesk);
+            }
+
+            bool wantRemoteNativeSteam = isRemoteDeck && !suppressed && _steamYielded && !_testIsolate && VirtualSteamDeckUsbipDevice.IsUsbipAvailable;
 
             if (!wasConnected && isRemoteDeck)
             {
@@ -3187,8 +3245,10 @@ namespace SCXInputBridge
             if (useDesktop != prevDesktopActive)
             {
                 lock (sess.StateLock) sess.DesktopActiveNow = useDesktop;
+                sess.Runtime.ReleaseAll();
                 if (useDesktop) sess.ZeroPad(false);
                 else sess.Desktop.ReleaseAll();
+                if (!inGameContext) SyncSessionDesktopActionSet(sess, useDesktop);
             }
 
             // Customizable Desktop <-> Controller switch when no game client or AppExe profile is active
@@ -3253,6 +3313,13 @@ namespace SCXInputBridge
                 sess.TapPulseUntilMs = 0;
             }
 
+            lock (sess.StateLock)
+            {
+                standaloneDesktop = sess.StandaloneDesktop;
+                useDesktop = (!inGameContext) && standaloneDesktop;
+                sess.DesktopActiveNow = useDesktop;
+            }
+
             if (appFocused && !hasAppProfile)
             {
                 sess.Runtime.ReleaseAll();
@@ -3262,15 +3329,18 @@ namespace SCXInputBridge
             else
             {
                 ControllerProfile effProf = Profiles.GetById(autoProfId ?? Settings.GetProfileForDevice(sess.DeviceId, sess.ControllerType));
-                bool desktopNow;
-                lock (sess.StateLock) desktopNow = sess.DesktopActiveNow;
+                bool desktopNow = useDesktop;
                 if (desktopNow)
                 {
-                    bool hasDesktopSet = false;
-                    for (int si = 0; si < effProf.ActionSets.Count; si++)
-                        if (string.Equals(effProf.ActionSets[si].Name, "Desktop", StringComparison.OrdinalIgnoreCase))
-                        { hasDesktopSet = true; break; }
-                    if (!hasDesktopSet) effProf = Profiles.GetDesktopProfile(sess.ControllerType);
+                    if (!ProfileHasDesktopSet(effProf))
+                        effProf = Profiles.GetDesktopProfile(sess.ControllerType);
+                    if (ProfileHasDesktopSet(effProf) && !string.Equals(sess.Runtime.ActiveSetName, "Desktop", StringComparison.OrdinalIgnoreCase))
+                        sess.Runtime.SelectActionSetByName(effProf, "Desktop");
+                }
+                else if (!inGameContext)
+                {
+                    if (ProfileHasDesktopAndGamepadSets(effProf) && string.Equals(sess.Runtime.ActiveSetName, "Desktop", StringComparison.OrdinalIgnoreCase))
+                        sess.Runtime.SelectActionSetByName(effProf, "Gamepad");
                 }
 
                 if (clientConnected && appFocused && effProf != null && effProf.ActionSets.Count > 1 && gMode < effProf.ActionSets.Count)
@@ -3300,7 +3370,24 @@ namespace SCXInputBridge
                     nowMs,
                     effSuppress,
                     hap => FireSessionHaptic(sess, hap),
-                    setName => { if (Settings.ShowModeToasts) EnqueueToast(sess.DisplayName + ": " + setName, effProf.Name, Color.FromArgb(56, 189, 248)); },
+                    setName =>
+                    {
+                        if (!inGameContext && ProfileHasDesktopAndGamepadSets(effProf))
+                        {
+                            if (string.Equals(setName, "Desktop", StringComparison.OrdinalIgnoreCase))
+                            {
+                                lock (sess.StateLock) { sess.StandaloneDesktop = true; sess.DesktopActiveNow = true; }
+                                if (isPrimary) Settings.SetStandaloneDesktop(true);
+                                sess.ZeroPad(false);
+                            }
+                            else if (string.Equals(setName, "Gamepad", StringComparison.OrdinalIgnoreCase))
+                            {
+                                lock (sess.StateLock) { sess.StandaloneDesktop = false; sess.DesktopActiveNow = false; }
+                                if (isPrimary) Settings.SetStandaloneDesktop(false);
+                            }
+                        }
+                        if (Settings.ShowModeToasts) EnqueueToast(sess.DisplayName + ": " + setName, effProf.Name, Color.FromArgb(56, 189, 248));
+                    },
                     out pb, out plt, out prt, out plx, out ply, out prx, out pry);
 
                 sess.SubmitX360(pb, plt, prt, plx, ply, prx, pry, nowMs, true, suppressed, RecordLatencyUs, readDoneTicks);
@@ -4057,10 +4144,16 @@ namespace SCXInputBridge
                         FireSessionHaptic(sess, new HapticEvent { Fire = true, Side = Protocol.HapticSideBoth, Cmd = Protocol.HapticCmdClick, GainDb = 0 });
                     }
 
-                    // Tick idle coasting & tap-replay cleanup
-                    if (sess.Connected)
+                    // Tick idle coasting & tap-replay cleanup (skip when yielded to Steam / native Steam Input)
+                    bool skipIdleTick = (sess.Transport != DeviceTransport.RemoteUdp && yieldNow) ||
+                                        (sess.VirtualSteamInput != null && sess.VirtualSteamInput.IsAttached);
+                    if (sess.Connected && !skipIdleTick)
                     {
                         ControllerProfile idleProf = Profiles.GetById(sess.AutoMatchedProfileId ?? Settings.GetProfileForDevice(sess.DeviceId, sess.ControllerType));
+                        bool idleDesk;
+                        lock (sess.StateLock) idleDesk = sess.DesktopActiveNow;
+                        if (idleDesk && !ProfileHasDesktopSet(idleProf))
+                            idleProf = Profiles.GetDesktopProfile(sess.ControllerType);
                         sess.Runtime.TickIdle(idleProf, nowMs / 1000.0, nowMs, hap => FireSessionHaptic(sess, hap));
                     }
 
@@ -4084,9 +4177,11 @@ namespace SCXInputBridge
                         lock (sess.StateLock)
                         {
                             sess.Connected = false;
-                            sess.StandaloneDesktop = false;
+                            sess.StandaloneDesktop = true;
                             sess.DesktopActiveNow = false;
                         }
+                        if (sess == GetPrimarySession(true))
+                            Settings.SetStandaloneDesktop(true);
                         if (sess.Transport == DeviceTransport.RemoteUdp)
                             removeRemote.Add(sess);
                     }
@@ -5527,7 +5622,7 @@ namespace SCXInputBridge
                     }
                     item.DropDownItems.Add(subDevProf);
 
-                    ToolStripMenuItem miModeGame = new ToolStripMenuItem("Mode: Controller (Xbox 360)") { Checked = !d.StandaloneDesktop };
+                    ToolStripMenuItem miModeGame = new ToolStripMenuItem("Mode: Gamepad (Xbox 360)") { Checked = !d.StandaloneDesktop };
                     ToolStripMenuItem miModeDesk = new ToolStripMenuItem("Mode: Desktop") { Checked = d.StandaloneDesktop };
                     miModeGame.Click += (snd, ev) => { _engine.SetDeviceStandaloneMode(capId, false, true); UpdateTray(); };
                     miModeDesk.Click += (snd, ev) => { _engine.SetDeviceStandaloneMode(capId, true, true); UpdateTray(); };
@@ -5680,7 +5775,7 @@ namespace SCXInputBridge
             {
                 key = "green";
                 color = Color.FromArgb(52, 211, 118);
-                status = string.Format("Controller Mode • {0} Hz", s.HidHz);
+                status = string.Format("Gamepad Mode • {0} Hz", s.HidHz);
             }
 
             _miStatus.Text = status;

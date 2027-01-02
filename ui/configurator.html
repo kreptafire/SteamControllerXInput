@@ -791,7 +791,7 @@ async function refreshState() {
       if (first && first.nativeSteamInput) { dot.classList.add('yield'); txt.textContent = first.displayName + ' • Steam Input' + (first.auxJoystickActive ? ' + Aux HID' : ''); }
       else if (first && first.vigemSuppressedByExternal) { dot.classList.add('desk'); txt.textContent = first.displayName + ' • Streaming Aux' + (first.auxJoystickActive ? ' HID' : ''); }
       else if (first && first.desktopActiveNow) { dot.classList.add('desk'); txt.textContent = first.displayName + ' • Desktop' + (first.auxJoystickActive ? ' + Aux' : ''); }
-      else { dot.classList.add('on'); txt.textContent = (first ? first.displayName : s.hidPidLabel) + (first && first.auxJoystickActive ? ' + Aux HID' : '') + (first && first.batteryPct <= 100 ? ' • ' + first.batteryPct + '%' : ''); }
+      else { dot.classList.add('on'); txt.textContent = (first ? first.displayName : s.hidPidLabel) + ' • Gamepad' + (first && first.auxJoystickActive ? ' + Aux' : '') + (first && first.batteryPct <= 100 ? ' • ' + first.batteryPct + '%' : ''); }
     }
     document.getElementById('footProfile').textContent = (APP.activeProfile ? APP.activeProfile.name : s.activeProfileName) + ' [' + (APP.activeProfile && APP.activeProfile.actionSets[APP.setIdx] ? APP.activeProfile.actionSets[APP.setIdx].name : 'Default') + ']';
     document.getElementById('footPerf').textContent = connCount > 0 ? (s.hidHz + ' Hz • ' + s.latAvgUs + ' us') : 'Waiting for controller';

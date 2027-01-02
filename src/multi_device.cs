@@ -387,7 +387,8 @@ namespace SCXInputBridge
                 Pad = new ViGEmX360(ViGEmX360.VidMicrosoft, ViGEmX360.PidSteamDeck, ViGEmX360.FriendlyDeckName);
             else
                 Pad = new ViGEmX360(ViGEmX360.VidMicrosoft, ViGEmX360.PidSteamController, ViGEmX360.FriendlyControllerName);
-            StandaloneDesktop = false; // Always start in Controller Mode
+            StandaloneDesktop = true; // Start in Desktop Mode (matching Steam Desktop Layout default)
+            DesktopActiveNow = true;
         }
 
         public void ZeroPad(bool forceDisconnect)
