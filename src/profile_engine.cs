@@ -890,8 +890,9 @@ namespace SCXInputBridge
                 case StickMode.AsMouse:
                     if (mag > 0.0)
                     {
-                        _stickMouseRemX += x * 11.0 * cfg.MouseSensitivity;
-                        _stickMouseRemY += -y * 11.0 * cfg.MouseSensitivity;
+                        double dScale = Native.GetDisplayMouseScale();
+                        _stickMouseRemX += x * 11.0 * cfg.MouseSensitivity * dScale;
+                        _stickMouseRemY += -y * 11.0 * cfg.MouseSensitivity * dScale;
                         int ix = (int)Math.Truncate(_stickMouseRemX);
                         int iy = (int)Math.Truncate(_stickMouseRemY);
                         if (ix != 0 || iy != 0)
@@ -1109,8 +1110,9 @@ namespace SCXInputBridge
                     double dx = 0, dy = 0;
                     if (touch && ps.PrevTouch)
                     {
-                        double rdx = (rawX - ps.PrevX) / 28.0;
-                        double rdy = -(rawY - ps.PrevY) / 28.0;
+                        double dScale = Native.GetDisplayMouseScale();
+                        double rdx = ((rawX - ps.PrevX) / 28.0) * dScale;
+                        double rdy = (-(rawY - ps.PrevY) / 28.0) * dScale;
                         if (Math.Abs(cfg.RotationDeg) > 0.1)
                         {
                             double rad = cfg.RotationDeg * Math.PI / 180.0;

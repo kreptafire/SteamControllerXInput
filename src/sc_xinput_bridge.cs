@@ -424,6 +424,82 @@ namespace SCXInputBridge
             SendInput(1, inp, Marshal.SizeOf(typeof(INPUT)));
         }
 
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct DEVMODEW
+        {
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+            public string dmDeviceName;
+            public ushort dmSpecVersion;
+            public ushort dmDriverVersion;
+            public ushort dmSize;
+            public ushort dmDriverExtra;
+            public uint dmFields;
+            public int dmPositionX;
+            public int dmPositionY;
+            public uint dmDisplayOrientation;
+            public uint dmDisplayFixedOutput;
+            public short dmColor;
+            public short dmDuplex;
+            public short dmYResolution;
+            public short dmTTOption;
+            public short dmCollate;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+            public string dmFormName;
+            public ushort dmLogPixels;
+            public uint dmBitsPerPel;
+            public uint dmPelsWidth;
+            public uint dmPelsHeight;
+            public uint dmDisplayFlags;
+            public uint dmDisplayFrequency;
+        }
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern bool EnumDisplaySettingsW(string lpszDeviceName, int iModeNum, ref DEVMODEW lpDevMode);
+
+        private static readonly object _mouseScaleLock = new object();
+        private static readonly Stopwatch _mouseScaleClock = Stopwatch.StartNew();
+        private static long _mouseScaleLastMs = -2000;
+        private static double _mouseScaleCached = 1.0;
+
+        /// <summary>
+        /// Scales trackpad/joystick mouse deltas relative to primary display physical height (2160p = 1.00x).
+        /// Keeps 2160p unchanged while slowing 1280x800 (~0.37x) / 1080p (~0.50x) to match native SteamOS feel.
+        /// </summary>
+        public static double GetDisplayMouseScale()
+        {
+            long now = _mouseScaleClock.ElapsedMilliseconds;
+            lock (_mouseScaleLock)
+            {
+                if (_mouseScaleLastMs >= 0 && (now - _mouseScaleLastMs) < 1000)
+                    return _mouseScaleCached;
+                _mouseScaleLastMs = now;
+                int h = 0;
+                try
+                {
+                    DEVMODEW dm = new DEVMODEW();
+                    dm.dmSize = (ushort)Marshal.SizeOf(typeof(DEVMODEW));
+                    if (EnumDisplaySettingsW(null, -1, ref dm) && dm.dmPelsHeight > 0)
+                        h = (int)dm.dmPelsHeight;
+                }
+                catch { }
+                if (h <= 0)
+                {
+                    try
+                    {
+                        Screen ps = Screen.PrimaryScreen;
+                        if (ps != null && ps.Bounds.Height > 0)
+                            h = ps.Bounds.Height;
+                    }
+                    catch { }
+                }
+                double scale = h > 0 ? (h / 2160.0) : 1.0;
+                if (scale < 0.35) scale = 0.35;
+                if (scale > 1.50) scale = 1.50;
+                _mouseScaleCached = scale;
+                return scale;
+            }
+        }
+
         public static void SendKeyCombo(ushort modVk, ushort keyVk)
         {
             SendKey(modVk, true, false);
@@ -1954,7 +2030,7 @@ namespace SCXInputBridge
             _lastT = nowSec;
             _hasLastT = true;
 
-            double sens = settings.TrackpadSensitivity;
+            double sens = settings.TrackpadSensitivity * Native.GetDisplayMouseScale();
             uint btns = st.Buttons;
             uint pressed = btns & ~prevBtns;
 
