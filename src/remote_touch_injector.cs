@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 namespace SCXInputBridge
@@ -162,6 +163,7 @@ namespace SCXInputBridge
         }
 
         private const int ReinitCooldownMs = 500;
+        private readonly Stopwatch _clock = Stopwatch.StartNew();
         private readonly object _touchLock = new object();
         private readonly ActiveContactState[] _contacts = new ActiveContactState[MaxSlots];
         private bool _initialized = false;
@@ -463,7 +465,7 @@ namespace SCXInputBridge
         {
             lock (_touchLock)
             {
-                ReleaseAllContactsLocked(Environment.TickCount);
+                ReleaseAllContactsLocked(_clock.ElapsedMilliseconds);
             }
         }
 
@@ -471,7 +473,7 @@ namespace SCXInputBridge
         {
             lock (_touchLock)
             {
-                ReleaseAllContactsLocked(Environment.TickCount);
+                ReleaseAllContactsLocked(_clock.ElapsedMilliseconds);
                 ClearContactStateLocked();
                 _hasCachedDisplay = false;
                 _lastDisplayScanMs = -DisplayCacheMs;
@@ -482,27 +484,29 @@ namespace SCXInputBridge
 
         public void CheckWatchdog(long nowMs)
         {
+            long localNow = _clock.ElapsedMilliseconds;
             lock (_touchLock)
             {
-                if (_activeCount > 0 && (nowMs - _lastPacketMs) >= IdleWatchdogMs)
-                    ReleaseAllContactsLocked(nowMs);
+                if (_activeCount > 0 && (localNow - _lastPacketMs) >= IdleWatchdogMs)
+                    ReleaseAllContactsLocked(localNow);
             }
         }
 
         public void ProcessTouchPacket(byte[] data, long nowMs)
         {
             if (data == null || data.Length < 104) return;
+            long localNow = _clock.ElapsedMilliseconds;
             lock (_touchLock)
             {
-                _lastPacketMs = nowMs;
+                _lastPacketMs = localNow;
                 byte flags = data[5];
                 if ((flags & TouchFlagClearAll) != 0)
                 {
-                    ReleaseAllContactsLocked(nowMs);
+                    ReleaseAllContactsLocked(localNow);
                     return;
                 }
 
-                StreamDisplayBounds mon = ResolveStreamedDisplayBoundsLocked(nowMs);
+                StreamDisplayBounds mon = ResolveStreamedDisplayBoundsLocked(localNow);
                 bool[] seenActive = new bool[MaxSlots];
                 List<POINTER_TOUCH_INFO> batch = new List<POINTER_TOUCH_INFO>();
 
@@ -562,7 +566,7 @@ namespace SCXInputBridge
                 _activeCount = countDown;
                 if (batch.Count > 0)
                 {
-                    if (!InjectBatchLocked(batch, nowMs))
+                    if (!InjectBatchLocked(batch, localNow))
                         ClearContactStateLocked();
                 }
             }

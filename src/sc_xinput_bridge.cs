@@ -315,6 +315,13 @@ namespace SCXInputBridge
         [DllImport("user32.dll")]
         public static extern IntPtr GetForegroundWindow();
 
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern IntPtr FindWindowW(string lpClassName, string lpWindowName);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool IsWindowVisible(IntPtr hWnd);
+
         [DllImport("user32.dll")]
         public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
@@ -415,6 +422,14 @@ namespace SCXInputBridge
             if (!down) flags |= KEYEVENTF_KEYUP;
             inp[0].u.ki.dwFlags = flags;
             SendInput(1, inp, Marshal.SizeOf(typeof(INPUT)));
+        }
+
+        public static void SendKeyCombo(ushort modVk, ushort keyVk)
+        {
+            SendKey(modVk, true, false);
+            SendKey(keyVk, true, false);
+            SendKey(keyVk, false, false);
+            SendKey(modVk, false, false);
         }
     }
 
@@ -2176,6 +2191,18 @@ namespace SCXInputBridge
         private readonly SteamActiveProfileMonitor _steamProfileMonitor = new SteamActiveProfileMonitor();
         private readonly CemuhookDsuServer _dsuServer = new CemuhookDsuServer();
 
+        // Streaming Steam Big Picture Mode system button forwarding (Ctrl+1 / Ctrl+2 / Shift+Tab)
+        private long _bpmLastCheckMs = -1000;
+        private bool _bpmOpenCached = false;
+        private bool _bpmFgCached = false;
+        private IntPtr _bpmLastFgHwnd = IntPtr.Zero;
+        private bool _bpmSteamDown = false;
+        private bool _bpmQamDown = false;
+        private bool _bpmChordSeen = false;
+        private long _bpmPressStartMs = 0;
+        private bool _bpmOverlayOpen = false;
+        private readonly object _bpmLock = new object();
+
         private long _lastLegacyMs = 0;
         private bool _legacyNonZero = false;
         private readonly Stopwatch _sw = Stopwatch.StartNew();
@@ -2397,6 +2424,158 @@ namespace SCXInputBridge
             lock (sess.StateLock) autoId = sess.AutoMatchedProfileId;
             string pid = autoId ?? Settings.GetProfileForDevice(sess.DeviceId, sess.ControllerType);
             return Profiles.GetById(pid);
+        }
+
+        private void CheckSteamBigPicture(long nowMs, out bool bpmOpen, out bool bpmFg, out IntPtr fgHwnd)
+        {
+            fgHwnd = IntPtr.Zero;
+            lock (_bpmLock)
+            {
+                if ((nowMs - _bpmLastCheckMs) < 250)
+                {
+                    bpmOpen = _bpmOpenCached;
+                    bpmFg = _bpmFgCached;
+                    fgHwnd = _bpmLastFgHwnd;
+                    return;
+                }
+                _bpmLastCheckMs = nowMs;
+            }
+            bool open = false;
+            bool fg = false;
+            IntPtr curFg = IntPtr.Zero;
+            try
+            {
+                IntPtr bpmHwnd = Native.FindWindowW(null, "Steam Big Picture Mode");
+                open = (bpmHwnd != IntPtr.Zero && Native.IsWindowVisible(bpmHwnd));
+                curFg = Native.GetForegroundWindow();
+                if (open && curFg != IntPtr.Zero)
+                {
+                    if (curFg == bpmHwnd)
+                    {
+                        fg = true;
+                    }
+                    else
+                    {
+                        string exe;
+                        int pid;
+                        Native.GetForegroundProcessInfo(out exe, out pid);
+                        if (exe == "steamwebhelper.exe" || exe == "steam.exe")
+                            fg = true;
+                    }
+                }
+            }
+            catch { }
+            lock (_bpmLock)
+            {
+                if (curFg != _bpmLastFgHwnd)
+                    _bpmOverlayOpen = false;
+                _bpmLastFgHwnd = curFg;
+                _bpmOpenCached = open;
+                _bpmFgCached = fg;
+            }
+            bpmOpen = open;
+            bpmFg = fg;
+            fgHwnd = curFg;
+        }
+
+        private static bool HasExplicitSlotBinding(ControllerProfile prof, ControlSlot slot)
+        {
+            if (prof == null || prof.ActionSets == null || prof.ActionSets.Count == 0) return false;
+            ButtonBinding b = prof.ActionSets[0].GetButton(slot);
+            if (b == null || b.Activators == null) return false;
+            for (int i = 0; i < b.Activators.Count; i++)
+            {
+                ActivatorEntry act = b.Activators[i];
+                if (act != null && act.Target != null && act.Target.Kind != OutputKind.None)
+                    return true;
+            }
+            return false;
+        }
+
+        private void HandleStreamingBigPictureSystemButtons(ControllerSession sess, ControllerProfile auxProf, ref TritonState auxSt, long nowMs)
+        {
+            if (!_steamRunning) return;
+            bool bpmOpen;
+            bool bpmFg;
+            IntPtr fgHwnd;
+            CheckSteamBigPicture(nowMs, out bpmOpen, out bpmFg, out fgHwnd);
+            if (!bpmOpen)
+            {
+                lock (_bpmLock)
+                {
+                    _bpmSteamDown = false;
+                    _bpmQamDown = false;
+                    _bpmChordSeen = false;
+                }
+                return;
+            }
+
+            bool steamBound = HasExplicitSlotBinding(auxProf, ControlSlot.Steam);
+            bool qamBound = HasExplicitSlotBinding(auxProf, ControlSlot.Qam);
+            bool steamDown = !steamBound && ((auxSt.Buttons & Protocol.BtnSteam) != 0);
+            bool qamDown = !qamBound && ((auxSt.Buttons & Protocol.BtnQam) != 0);
+
+            bool fireSteam = false;
+            bool fireQam = false;
+            bool fireOverlayForQam = false;
+
+            lock (_bpmLock)
+            {
+                bool anyPrev = _bpmSteamDown || _bpmQamDown;
+                bool anyNow = steamDown || qamDown;
+                if (anyNow && !anyPrev)
+                    _bpmPressStartMs = nowMs;
+
+                if (steamDown && qamDown)
+                    _bpmChordSeen = true;
+
+                long heldMs = nowMs - _bpmPressStartMs;
+                if (!steamDown && _bpmSteamDown && !_bpmChordSeen && heldMs <= 650)
+                {
+                    fireSteam = true;
+                    if (!bpmFg) _bpmOverlayOpen = !_bpmOverlayOpen;
+                }
+                if (!qamDown && _bpmQamDown && !_bpmChordSeen && heldMs <= 650)
+                {
+                    fireQam = true;
+                    if (!bpmFg && !_bpmOverlayOpen)
+                    {
+                        _bpmOverlayOpen = true;
+                        fireOverlayForQam = true;
+                    }
+                }
+
+                _bpmSteamDown = steamDown;
+                _bpmQamDown = qamDown;
+                if (!anyNow) _bpmChordSeen = false;
+            }
+
+            if (fireSteam)
+            {
+                if (bpmFg)
+                    Native.SendKeyCombo(Native.VK_LCONTROL, 0x31);
+                else
+                    Native.SendKeyCombo(Native.VK_LSHIFT, Native.VK_TAB);
+            }
+            if (fireQam)
+            {
+                if (bpmFg || !fireOverlayForQam)
+                {
+                    Native.SendKeyCombo(Native.VK_LCONTROL, 0x32);
+                }
+                else
+                {
+                    Native.SendKeyCombo(Native.VK_LSHIFT, Native.VK_TAB);
+                    ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        Thread.Sleep(140);
+                        Native.SendKeyCombo(Native.VK_LCONTROL, 0x32);
+                    });
+                }
+            }
+
+            if (!steamBound) auxSt.Buttons &= ~Protocol.BtnSteam;
+            if (!qamBound) auxSt.Buttons &= ~Protocol.BtnQam;
         }
 
         private void DriveSessionAuxOnly(ControllerSession sess, ControllerProfile auxProf, ref TritonState auxSt, long nowMs, string filterSummary)
@@ -3281,6 +3460,7 @@ namespace SCXInputBridge
                 auxStB.Lsx = 0; auxStB.Lsy = 0;
                 auxStB.Rsx = 0; auxStB.Rsy = 0;
                 auxStB.TrigL = 0; auxStB.TrigR = 0;
+                HandleStreamingBigPictureSystemButtons(sess, auxProfB, ref auxStB, nowMs);
                 DriveSessionAuxOnly(sess, auxProfB, ref auxStB, nowMs, "Streaming Aux (X360 muted)");
                 lock (sess.StateLock) sess.PrevRawBtns = st.Buttons;
                 return;
