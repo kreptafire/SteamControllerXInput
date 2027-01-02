@@ -25,7 +25,6 @@ if ($LASTEXITCODE -ne 0) { throw "sc_xinput_bridge.exe build failed ($LASTEXITCO
 Write-Host "[2/2] Building SteamControllerXInput-Setup.exe..."
 & $csc /nologo /optimize+ /warn:4 /target:winexe "/win32icon:$root\assets\app.ico" /r:System.Windows.Forms.dll /r:System.Drawing.dll `
     "/resource:$dist\sc_xinput_bridge.exe,sc_xinput_bridge.exe" `
-    "/resource:$root\gremlin\steam_controller_triton.py,steam_controller_triton.py" `
     "/resource:$root\gremlin\dsu_gyro.py,dsu_gyro.py" `
     "/out:$dist\SteamControllerXInput-Setup.exe" `
     "$root\src\installer.cs"

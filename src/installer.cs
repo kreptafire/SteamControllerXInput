@@ -106,7 +106,7 @@ namespace SteamControllerXInputSetup
         public const string AppTitle = "Steam Controller (Xinput)";
         public const string DeckTitle = "Steam Deck (Xinput)";
         public const string DefaultX360Title = "Controller (Xbox 360 For Windows)";
-        public const string AppVersion = "1.5.12";
+        public const string AppVersion = "1.5.13";
         public const string Publisher = "kreptafire";
         public const string UninstallKeyName = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SteamControllerXInput";
         public const string OemKeyPath = @"System\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM\VID_045E&PID_02A2";
@@ -278,7 +278,6 @@ namespace SteamControllerXInputSetup
             if (onStatus != null) onStatus("Installing Steam Controller (Xinput)...");
             string dir = machineInstall ? MachineInstallDir : UserInstallDir;
             string exePath = Path.Combine(dir, "sc_xinput_bridge.exe");
-            string pyPath = Path.Combine(dir, "steam_controller_triton.py");
             string dsuPyPath = Path.Combine(dir, "dsu_gyro.py");
             string uninstPath = Path.Combine(dir, "Uninstall.exe");
 
@@ -286,7 +285,6 @@ namespace SteamControllerXInputSetup
             Directory.CreateDirectory(dir);
 
             ExtractResource("sc_xinput_bridge.exe", exePath);
-            ExtractResource("steam_controller_triton.py", pyPath);
             ExtractResource("dsu_gyro.py", dsuPyPath);
 
             string selfPath = Application.ExecutablePath;
@@ -295,7 +293,6 @@ namespace SteamControllerXInputSetup
 
             if (!string.IsNullOrEmpty(gremlinPluginDir) && Directory.Exists(gremlinPluginDir))
             {
-                File.Copy(pyPath, Path.Combine(gremlinPluginDir, "steam_controller_triton.py"), true);
                 File.Copy(dsuPyPath, Path.Combine(gremlinPluginDir, "dsu_gyro.py"), true);
             }
 
@@ -337,7 +334,7 @@ namespace SteamControllerXInputSetup
                 u.SetValue("UninstallString", "\"" + uninstPath + "\" /uninstall");
                 u.SetValue("QuietUninstallString", "\"" + uninstPath + "\" /uninstall /silent");
                 u.SetValue("URLInfoAbout", "https://github.com/kreptafire/SteamControllerXInput");
-                int estKb = (int)Math.Max(1, (new FileInfo(exePath).Length + new FileInfo(uninstPath).Length + new FileInfo(pyPath).Length) / 1024);
+                int estKb = (int)Math.Max(1, (new FileInfo(exePath).Length + new FileInfo(uninstPath).Length + new FileInfo(dsuPyPath).Length) / 1024);
                 u.SetValue("EstimatedSize", estKb, RegistryValueKind.DWord);
                 u.SetValue("NoModify", 1, RegistryValueKind.DWord);
                 u.SetValue("NoRepair", 1, RegistryValueKind.DWord);
@@ -491,7 +488,7 @@ namespace SteamControllerXInputSetup
             _chkAutoStart = new CheckBox { Text = "Start automatically at Windows login", Checked = true, ForeColor = ForeColor, Location = new Point(20, 158), Size = new Size(400, 22) };
             _chkLaunch = new CheckBox { Text = "Launch Steam Controller (Xinput) after install", Checked = true, ForeColor = ForeColor, Location = new Point(20, 182), Size = new Size(400, 22) };
             string defaultJg = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Joystick Gremlin");
-            _chkGremlin = new CheckBox { Text = "Also copy Joystick Gremlin plugins (triton + dsu_gyro):", Checked = Directory.Exists(defaultJg), ForeColor = ForeColor, Location = new Point(20, 210), Size = new Size(455, 22) };
+            _chkGremlin = new CheckBox { Text = "Also copy Joystick Gremlin DSU gyro plugin (dsu_gyro.py):", Checked = Directory.Exists(defaultJg), ForeColor = ForeColor, Location = new Point(20, 210), Size = new Size(455, 22) };
             _txtGremlin = new TextBox { Text = defaultJg, Location = new Point(40, 236), Size = new Size(364, 23) };
             Button btnBrowse = new Button { Text = "Browse...", Location = new Point(410, 235), Size = new Size(72, 25), FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(40, 48, 60), ForeColor = ForeColor };
             btnBrowse.Click += (s, e) =>

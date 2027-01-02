@@ -979,14 +979,10 @@ namespace SCXInputBridge
                 AuxAxisId axY = isRight ? AuxAxisId.Rx : AuxAxisId.Y;
                 AuxAxisId axF = isRight ? AuxAxisId.Dial : AuxAxisId.Slider;
 
-                double nx0 = rawX / 32767.0;
-                double ny0 = rawY / 32767.0;
-                double mag0 = Math.Min(1.0, Math.Sqrt(nx0 * nx0 + ny0 * ny0));
-                if (touch && mag0 > 0.10)
+                if (touch)
                 {
-                    double scaled0 = Math.Min(1.0, (mag0 - 0.10) / 0.90);
-                    SetAuxAxis(axX, (int)Math.Round((nx0 / mag0) * scaled0 * 32767.0));
-                    SetAuxAxis(axY, (int)Math.Round((ny0 / mag0) * scaled0 * 32767.0));
+                    SetAuxAxis(axX, (int)rawX);
+                    SetAuxAxis(axY, (int)rawY);
                 }
                 else
                 {
