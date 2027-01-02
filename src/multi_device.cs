@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 
 namespace SCXInputBridge
@@ -343,6 +344,32 @@ namespace SCXInputBridge
                 if (presentSteamVirt > 0) return true;
 
                 if (CountXInputSlots() > ourTotalPluggedViGEmCount) return true;
+            }
+            catch { }
+            return false;
+        }
+
+        // Detects an active Apollo/Sunshine streaming session without relying on its virtual X360 gamepad.
+        // Verified on live Apollo: media UDP 47998..48000 and RTSP TCP 48010 Established exist only while streaming.
+        public static bool IsApolloSunshineStreamActive()
+        {
+            try
+            {
+                IPGlobalProperties ipgp = IPGlobalProperties.GetIPGlobalProperties();
+                IPEndPoint[] udpListeners = ipgp.GetActiveUdpListeners();
+                for (int i = 0; i < udpListeners.Length; i++)
+                {
+                    int port = udpListeners[i].Port;
+                    if (port >= 47998 && port <= 48000)
+                        return true;
+                }
+                TcpConnectionInformation[] tcpConns = ipgp.GetActiveTcpConnections();
+                for (int i = 0; i < tcpConns.Length; i++)
+                {
+                    TcpConnectionInformation c = tcpConns[i];
+                    if (c.State == TcpState.Established && c.LocalEndPoint != null && c.LocalEndPoint.Port == 48010)
+                        return true;
+                }
             }
             catch { }
             return false;

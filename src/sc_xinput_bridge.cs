@@ -2187,6 +2187,7 @@ namespace SCXInputBridge
         private long _steamYieldGraceUntilMs = 0;
         private volatile bool _testIsolate = false;
         private volatile bool _externalX360Detected = false;
+        private volatile bool _streamingSessionActive = false;
         private readonly RemoteTouchInjector _remoteTouch = new RemoteTouchInjector();
         private readonly SteamActiveProfileMonitor _steamProfileMonitor = new SteamActiveProfileMonitor();
         private readonly CemuhookDsuServer _dsuServer = new CemuhookDsuServer();
@@ -3363,8 +3364,8 @@ namespace SCXInputBridge
             ControllerSession primary = GetPrimarySession(false);
             bool isPrimary = (primary == sess);
 
-            // Streaming-mode remote Deck: only attach Aux / stream DSU when the external X360 ViGEm controller is actually present
-            if (isRemoteDeck && sess.ExternalFlagFromRemote && !_externalX360Detected)
+            // Streaming-mode remote Deck: only attach Aux / stream DSU when a stream session is actually active
+            if (isRemoteDeck && sess.ExternalFlagFromRemote && !_streamingSessionActive)
             {
                 DetachSessionAux(sess);
                 sess.ZeroPad(true);
@@ -4063,6 +4064,7 @@ namespace SCXInputBridge
                                       Settings.RemoteDeckViGEmMode == RemoteViGEmMode.Never;
                         if (extSup) replyFlags |= DeckPairingManager.ReplyFlagExternalX360Suppressed;
                         if (_externalX360Detected) replyFlags |= DeckPairingManager.ReplyFlagExternalX360Present;
+                        if (_streamingSessionActive) replyFlags |= DeckPairingManager.ReplyFlagStreamActive;
                         if (_steamYielded && Settings.RemoteDeckViGEmMode != RemoteViGEmMode.Never && VirtualSteamDeckUsbipDevice.IsUsbipAvailable)
                             replyFlags |= DeckPairingManager.ReplyFlagWantRawNeptune;
 
@@ -4102,6 +4104,7 @@ namespace SCXInputBridge
                             ack[9] = 0;
                             ack[10] = (byte)(DeckPairingManager.ReplyFlagPinRequired | DeckPairingManager.ReplyFlagIsPaired |
                                 (_externalX360Detected ? DeckPairingManager.ReplyFlagExternalX360Present : 0) |
+                                (_streamingSessionActive ? DeckPairingManager.ReplyFlagStreamActive : 0) |
                                 ((_steamYielded && Settings.RemoteDeckViGEmMode != RemoteViGEmMode.Never && VirtualSteamDeckUsbipDevice.IsUsbipAvailable) ? DeckPairingManager.ReplyFlagWantRawNeptune : 0));
                             ack[11] = 2;
                             byte[] hostBytes = Encoding.UTF8.GetBytes(Environment.MachineName ?? "PC");
@@ -4194,7 +4197,7 @@ namespace SCXInputBridge
                             }
                             continue;
                         }
-                        if (!_externalX360Detected) continue;
+                        if (!_streamingSessionActive) continue;
                         _remoteTouch.ProcessTouchPacket(data, nowMs);
                     }
                     else if (magic == Protocol.MagicDeckBye && data.Length >= 8)
@@ -4390,10 +4393,13 @@ namespace SCXInputBridge
                     bool prevExt = _externalX360Detected;
                     bool nowExt = ExternalX360Detector.IsExternalVirtualX360Present(our028e, ourTotalViGEm);
                     _externalX360Detected = nowExt;
-                    if (prevExt != nowExt)
+                    bool prevStream = _streamingSessionActive;
+                    bool nowStream = nowExt || ExternalX360Detector.IsApolloSunshineStreamActive();
+                    _streamingSessionActive = nowStream;
+                    if (prevStream != nowStream || prevExt != nowExt)
                     {
                         _remoteTouch.ResetForReconnect();
-                        if (!nowExt)
+                        if (!nowStream)
                         {
                             remoteToDetach = new List<ControllerSession>();
                             lock (_sessionsLock)
